@@ -131,7 +131,7 @@ func TestConcurrentForceRefreshRotatesOnce(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			tokens[idx], errs[idx] = manager.ForceRefresh(context.Background())
+			tokens[idx], errs[idx] = manager.ForceRefresh(context.Background(), "")
 		}(i)
 	}
 	wg.Wait()
@@ -170,6 +170,42 @@ func TestRefreshKeepsCurrentTokenWhenResponseOmitsIt(t *testing.T) {
 	snapshot := manager.Snapshot()
 	if snapshot.RefreshToken != "refresh" {
 		t.Fatalf("refresh token = %q, want the previous one to be kept", snapshot.RefreshToken)
+	}
+}
+
+func TestForceRefreshSkipsWhenRejectedTokenIsGone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credentials.json")
+	stored := &creds.Credentials{
+		AccessToken:  "rejected",
+		RefreshToken: "refresh",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+	}
+	if err := creds.Save(path, stored); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	refresher := &fakeRefresher{tokens: &oauth.Tokens{AccessToken: "rotated", RefreshToken: "refresh2", ExpiresIn: 3600}}
+	manager, err := New(path, refresher)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	replacement := &creds.Credentials{
+		AccessToken:  "already-new",
+		RefreshToken: "refresh-other",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+		Revision:     4,
+	}
+	if err := creds.Save(path, replacement); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	token, err := manager.ForceRefresh(context.Background(), "rejected")
+	if err != nil {
+		t.Fatalf("force refresh: %v", err)
+	}
+	if token != "already-new" {
+		t.Fatalf("token = %q, want the token already stored on disk", token)
+	}
+	if refresher.calls.Load() != 0 {
+		t.Fatalf("refresh calls = %d, want 0", refresher.calls.Load())
 	}
 }
 

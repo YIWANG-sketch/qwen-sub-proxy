@@ -34,6 +34,7 @@ type Error struct {
 	Code        string
 	Description string
 	Status      int
+	RetryAfter  time.Duration
 }
 
 func (e *Error) Error() string {
@@ -82,12 +83,25 @@ const WebOrigin = "https://chat.qwen.ai"
 // builds the confirmation link itself from the user code, the way it is done
 // here, so the same URL is used.
 func AuthorizationURL(userCode string) string {
+	return authorizationURL(WebOrigin, userCode)
+}
+
+// AuthorizationURL builds the browser URL for this client's web origin.
+func (c *Client) AuthorizationURL(userCode string) string {
+	origin := WebOrigin
+	if c != nil && c.WebOrigin != "" {
+		origin = strings.TrimRight(c.WebOrigin, "/")
+	}
+	return authorizationURL(origin, userCode)
+}
+
+func authorizationURL(origin, userCode string) string {
 	query := url.Values{}
 	query.Set("user_code", userCode)
 	query.Set("client", "cli")
 	query.Set("entry", "qwen_code")
 	query.Set("paywallScene", "cli")
-	return WebOrigin + "/authorize?" + query.Encode()
+	return origin + "/authorize?" + query.Encode()
 }
 
 // Tokens is an OAuth token pair.
@@ -107,10 +121,15 @@ type UserInfo struct {
 	MemberType string `json:"member_type"`
 }
 
-// Client performs OAuth requests.
+// Client performs OAuth requests. Empty BaseURL, ClientID, Scope and
+// WebOrigin use the production subscription values.
 type Client struct {
-	HTTP    *http.Client
-	UserAge string
+	HTTP      *http.Client
+	UserAge   string
+	BaseURL   string
+	ClientID  string
+	Scope     string
+	WebOrigin string
 }
 
 // NewClient returns a Client with sane timeouts. Streaming is not performed
@@ -122,8 +141,30 @@ func NewClient(userAgent string) *Client {
 	}
 }
 
+func (c *Client) endpoint(path string) string {
+	base := BaseURL
+	if c != nil && c.BaseURL != "" {
+		base = strings.TrimRight(c.BaseURL, "/")
+	}
+	return base + path
+}
+
+func (c *Client) clientID() string {
+	if c != nil && c.ClientID != "" {
+		return c.ClientID
+	}
+	return ClientID
+}
+
+func (c *Client) scope() string {
+	if c != nil && c.Scope != "" {
+		return c.Scope
+	}
+	return Scope
+}
+
 func (c *Client) postForm(ctx context.Context, path string, form url.Values, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+path, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(path), strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}
@@ -134,7 +175,7 @@ func (c *Client) postForm(ctx context.Context, path string, form url.Values, out
 }
 
 func (c *Client) get(ctx context.Context, path, accessToken string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, BaseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint(path), nil)
 	if err != nil {
 		return err
 	}
@@ -157,7 +198,12 @@ func (c *Client) do(req *http.Request, out any) error {
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return parseError(resp.StatusCode, body)
+		err := parseError(resp.StatusCode, body)
+		var oauthErr *Error
+		if errors.As(err, &oauthErr) {
+			oauthErr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		}
+		return err
 	}
 	if out == nil {
 		return nil
@@ -195,8 +241,8 @@ func parseError(status int, body []byte) error {
 // DeviceCode starts a device authorization.
 func (c *Client) DeviceCode(ctx context.Context) (*DeviceAuth, error) {
 	form := url.Values{
-		"client_id": {ClientID},
-		"scope":     {Scope},
+		"client_id": {c.clientID()},
+		"scope":     {c.scope()},
 	}
 	var out DeviceAuth
 	if err := c.postForm(ctx, "/api/oauth/device/code", form, &out); err != nil {
@@ -209,7 +255,7 @@ func (c *Client) DeviceCode(ctx context.Context) (*DeviceAuth, error) {
 func (c *Client) Exchange(ctx context.Context, deviceCode string) (*Tokens, error) {
 	form := url.Values{
 		"grant_type":  {DeviceCodeGrant},
-		"client_id":   {ClientID},
+		"client_id":   {c.clientID()},
 		"device_code": {deviceCode},
 	}
 	var out Tokens
@@ -223,7 +269,7 @@ func (c *Client) Exchange(ctx context.Context, deviceCode string) (*Tokens, erro
 func (c *Client) Refresh(ctx context.Context, refreshToken string) (*Tokens, error) {
 	form := url.Values{
 		"grant_type":    {RefreshGrant},
-		"client_id":     {ClientID},
+		"client_id":     {c.clientID()},
 		"refresh_token": {refreshToken},
 	}
 	var out Tokens
@@ -245,7 +291,7 @@ func (c *Client) UserInfo(ctx context.Context, accessToken string) (*UserInfo, e
 // Revoke invalidates a refresh token server-side.
 func (c *Client) Revoke(ctx context.Context, token string) error {
 	form := url.Values{
-		"client_id":       {ClientID},
+		"client_id":       {c.clientID()},
 		"token":           {token},
 		"token_type_hint": {"refresh_token"},
 	}

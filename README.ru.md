@@ -12,7 +12,7 @@ English version: [README.md](README.md)
 
 Официальные ключи для сторонних клиентов выдают только другие продукты — Alibaba Cloud ModelStudio **Coding Plan** и QwenCloud **Token Plan** (ключи `sk-sp-…`). Если подписка на chat.qwen.ai уже оплачена, штадного способа направить туда другой инструмент нет.
 
-`qwen-sub-proxy` закрывает этот зазор: сам проходит OAuth device flow, сам поддерживает access_token в актуальном состоянии и поднимает локальный OpenAI-совместимый эндпоинт.
+`qwen-sub-proxy` закрывает этот зазор: сам проходит OAuth device flow, сам поддерживает access_token в актуальном состоянии и поднимает локальный эндпоинт. Chat Completions по умолчанию уходит байт-в-байт. OpenAI Responses и Anthropic Messages собираются в Chat внутри прокси.
 
 ```
 ZCode ──HTTP/OpenAI──▶ 127.0.0.1:8791 ──HTTPS/OpenAI + Bearer──▶ api.qwen.ai
@@ -123,7 +123,7 @@ curl http://127.0.0.1:8791/v1/chat/completions \
 <details>
 <summary>Claude Code</summary>
 
-Claude Code говорит по протоколу Anthropic, а прокси — по OpenAI. Нужен мост перед ним, либо используй официальный эндпоинт Alibaba Coding Plan: у него есть Anthropic-совместимый маршрут (`https://coding.dashscope.aliyuncs.com/apps/anthropic`).
+Укажи base URL `http://127.0.0.1:8791` и локальный ключ в `x-api-key` или `Authorization: Bearer`. Прокси принимает `POST /v1/messages` и переводит его в Chat Completions шлюза подписки. `redacted_thinking` и видео отклоняются с 400. Официально поддерживаемая альтернатива — Alibaba Cloud ModelStudio Coding Plan (`https://coding.dashscope.aliyuncs.com/apps/anthropic`).
 </details>
 
 ---
@@ -140,7 +140,7 @@ Claude Code говорит по протоколу Anthropic, а прокси �
 
 ## Форматы входа
 
-Тело запроса передаётся на шлюз байт-в-байт, поэтому работает всё, что понимает шлюз.
+`POST /v1/chat/completions` уходит байт-в-байт, пока `upstream.chat` не равен `normalize`. `/v1/responses` и `/v1/messages` сохраняют роли, параллельные tool calls, thinking и картинки. Модальность без отображения (видео, PDF, `redacted_thinking`) — это 400, запрос на шлюз не уходит.
 
 | Вход | Content part | Примечания |
 |---|---|---|
@@ -166,39 +166,64 @@ Qwen возвращает reasoning в **нестандартном поле**: 
 
 | Команда | Что делает |
 |---|---|
-| `login` | OAuth device flow, сохранение кредов, печать плана |
-| `serve` | Запуск локального прокси (`--host`, `--port`) |
-| `status` | План, остаток жизни токена, локальный ключ |
-| `models` | Каталог моделей шлюза |
-| `logout` | Отзыв refresh_token на сервере и удаление локальных кредов |
-| `healthcheck` | Проверка запущенного экземпляра |
+| `login` | OAuth device flow. `--no-browser` не открывает браузер. 429/5xx удлиняют опрос и учитывают `Retry-After` |
+| `serve` | Локальный прокси. `--host` и `--port` только loopback |
+| `status` | План, остаток жизни токена, локальный client key, метод блокировки. Admin key не печатается: только `configured` или `disabled` |
+| `models` | Каталог моделей. На 401 один refresh и один повтор |
+| `logout` | Сначала отзыв refresh_token, затем удаление локальных кредов |
+| `healthcheck` | Проверка запущенного экземпляра. `--port` перекрывает порт из конфигурации |
+| `admin-key` | Создаёт `$HOME/admin-key` (0600) и печатает ключ. `serve` сам файл не создаёт |
 
 ## Конфигурация
 
-| Переменная | По умолчанию | Значение |
+Приоритет: **флаги > окружение > `config.json` > значения по умолчанию**. Отсутствие `config.json` — нормальный режим. Файл в JSON, неизвестные поля отвергаются, остаётся предыдущий снимок. Горячая перезагрузка смотрит mtime и size (по умолчанию каждые 2 с). `SIGHUP` и `POST /admin/v1/reload` перечитывают файл и окружение. Флаги, заданные при старте, горячая перезагрузка не перекрывает. Адрес, порт, home, путь конфига и путь кредов требуют перезапуска.
+
+| Поле | По умолчанию | Окружение |
 |---|---|---|
-| `QWEN_SUB_PROXY_HOME` | `~/.config/qwen-sub-proxy` | Каталог конфигурации |
-| `QWEN_SUB_PROXY_KEY` | генерируется | Фиксированный локальный ключ вместо сгенерированного |
-| `QWEN_SUB_PROXY_LABEL` | `com.qwen-sub-proxy` | label launchd для `scripts/install.sh` |
+| `listen.host` / `listen.port` | `127.0.0.1:8791` | `QWEN_SUB_PROXY_HOST`, `QWEN_SUB_PROXY_PORT` |
+| client key | `$HOME/client-key` | `QWEN_SUB_PROXY_KEY` |
+| admin key | не задан, admin API выключен | `QWEN_SUB_PROXY_ADMIN_KEY` |
+| home | `~/.config/qwen-sub-proxy` | `QWEN_SUB_PROXY_HOME` |
+| `upstream.chat` | `passthrough` | `QWEN_SUB_PROXY_CHAT_MODE` |
+| `upstream.responses` / `messages` | `convert` | `QWEN_SUB_PROXY_RESPONSES_MODE`, `QWEN_SUB_PROXY_MESSAGES_MODE` |
+| `thinking.inject` | `false` | `QWEN_SUB_PROXY_THINKING_INJECT` |
+| `limits.apply_output_cap` | `false` | `QWEN_SUB_PROXY_APPLY_OUTPUT_CAP` |
+| `gateway.follow_redirects` | `false` | `QWEN_SUB_PROXY_FOLLOW_REDIRECTS` |
+| `oauth.refresh_leeway` | `60s` | `QWEN_SUB_PROXY_REFRESH_LEEWAY` |
+
+Полная таблица — в [docs/implementation-plan.md](docs/implementation-plan.md). `QWEN_SUB_PROXY_LABEL` — только label launchd в `scripts/install.sh`.
+
+Admin API на том же loopback-сокете. Пустой admin key означает 404. `PUT` с пустой строкой ключа сохраняет прежнее значение из файла.
+
+Существующий unit `qwen-sub-proxy` с `QWEN_SUB_PROXY_HOME=/opt/qwen-sub-proxy/config` менять не нужно: порт `8791`, ключ `/opt/qwen-sub-proxy/config/client-key`. Миграции нет. Без `config.json` меняется одно: клиент шлюза больше не следует редиректам.
 
 | Файл | Содержимое |
 |---|---|
-| `~/.config/qwen-sub-proxy/credentials.json` | Пара OAuth-токенов, права `0600` |
-| `~/.config/qwen-sub-proxy/client-key` | Локальный API-ключ прокси, права `0600` |
+| `credentials.json` | Пара OAuth-токенов, `0600`. Это не файл официального CLI |
+| `client-key` | Локальный ключ inference, `0600` |
+| `admin-key` | Ключ управления, только после `admin-key` |
+| `config.json` | Необязателен |
 
 ## Эндпоинты
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| `POST` | `/v1/chat/completions` | OpenAI Chat Completions, со стримингом и без |
-| `GET` | `/v1/models` | Каталог моделей (кэш) |
-| `GET` | `/health` | Состояние сервиса: план, жизнь токена, кэш моделей — без единого токена |
+| `POST` | `/v1/chat/completions` | Chat Completions, по умолчанию байтовый passthrough |
+| `POST` | `/v1/responses` | OpenAI Responses, перевод в Chat, пока `probe` не увидел нативный 2xx |
+| `POST` | `/v1/messages` | Anthropic Messages. `Authorization: Bearer` или `x-api-key` |
+| `GET` | `/v1/models` | Список OpenAI плюс поля шлюза, если они есть. 401 — один повтор; 403 не отдаёт старый кэш; 5xx может |
+| `GET` | `/health` | План, срок токена, кэш моделей. Без токенов и ключей |
+| `GET`/`PUT` | `/admin/v1/config` | Конфиг без секретов / атомарная замена файла |
+| `POST` | `/admin/v1/reload` | Перечитать файл и окружение |
 
 ## Как работает обновление токена
 
-- Access token короткоживущий. Прокси обновляет его за 60 секунд до истечения и ещё раз, если шлюз ответил `401`.
-- При обновлении пара токенов ротируется. Новый refresh_token пишется на диск **до** подмены в памяти.
+- Access token короткоживущий. Прокси обновляет его за `oauth.refresh_leeway` (60 с) до истечения и ещё раз, если шлюз ответил `401`.
+- Повтор после 401 делается только если в файле всё ещё тот access token, который шлюз отклонил. Иначе берётся то, что записал другой процесс, и token endpoint не вызывается.
+- Обновление держит межпроцессный lock `credentials.json.lock` (`flock`, stale 60 с, 100 мс × 350, `O_NOFOLLOW`).
+- Если ответ refresh не содержит новый refresh_token, текущий сохраняется. Файл пишется **до** подмены в памяти.
 - Параллельные запросы делят одно обновление: всплеск одновременных `401` вызывает ровно один обмен токенов.
+- 402, 429 и 5xx для inference не повторяются. Редиректы шлюза по умолчанию не следуются.
 - Ошибка обновления возвращается всем ожидающим запросам, поэтому всплеск не превращается в шторм запросов токенов.
 - Если отклонён сам refresh_token (`invalid_grant`), прокси отвечает `401 reauthentication_required`, сохраняет креды на диске и показывает `logged_in:false` в `/health`. Нужно снова выполнить `qwen-sub-proxy login`.
 
@@ -228,14 +253,16 @@ Qwen возвращает reasoning в **нестандартном поле**: 
 ## Разработка
 
 ```
-cmd/qwen-sub-proxy   CLI: serve | login | status | models | logout | healthcheck
-internal/config      Пути, User-Agent, значения по умолчанию
-internal/creds       Хранение кредов (0600/0700, атомарная запись) и локальный ключ
-internal/oauth       Device flow, обмен и refresh токенов, userinfo, revoke
-internal/tokenmgr    Жизненный цикл access token, single-flight refresh
-internal/gateway     HTTP-клиент api.qwen.ai
-internal/proxy       HTTP-сервер: /v1/chat/completions, /v1/models, /health
-docs/protocol.md     Контракт OAuth и шлюза, как он наблюдается
+cmd/qwen-sub-proxy   CLI: serve | login | status | models | logout | healthcheck | admin-key
+internal/config      Пути, config.json, флаги/окружение/файл, горячая перезагрузка
+internal/creds       Креды (0600/0700), локальные ключи, flock
+internal/oauth       Device flow, обмен, refresh, userinfo, revoke, backoff опроса
+internal/tokenmgr    Access token, single-flight, сравнение отклонённого токена
+internal/gateway     Клиент api.qwen.ai, редиректы по умолчанию выключены
+internal/convert     Normalize Chat, перевод Responses и Messages, SSE
+internal/proxy       HTTP-сервер, admin API, кэш probe
+docs/protocol.md     Контракт OAuth и шлюза
+docs/implementation-plan.md  Принятый дизайн и live-чеклист
 scripts/             install.sh, uninstall.sh, smoke.sh, zcode-provider.py
 ```
 

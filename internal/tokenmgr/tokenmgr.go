@@ -73,26 +73,51 @@ func (m *Manager) NeedsReauth() bool {
 
 // AccessToken returns a valid access token, refreshing it when needed.
 func (m *Manager) AccessToken(ctx context.Context) (string, error) {
-	return m.obtain(ctx, false)
+	return m.obtain(ctx, false, "")
+}
+
+// SetLeeway changes how early an access token is refreshed. A non-positive
+// value is ignored so a hot reload cannot disable expiry checks by accident.
+func (m *Manager) SetLeeway(leeway time.Duration) {
+	if leeway <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.leeway = leeway
+	m.mu.Unlock()
 }
 
 // ForceRefresh rotates the token pair immediately and returns the new access
 // token. It is used when the gateway rejects a token with 401.
 //
+// rejected is the access token the gateway refused. When the credential file
+// already holds a different access token, the refresh token is not rotated:
+// another request or process has already exchanged it. An empty rejected
+// value always rotates.
+//
 // The rotation runs under the same single-flight guard as a regular refresh:
 // concurrent 401 responses must not exchange the same refresh token twice,
 // because the first exchange invalidates it.
-func (m *Manager) ForceRefresh(ctx context.Context) (string, error) {
-	return m.obtain(ctx, true)
+func (m *Manager) ForceRefresh(ctx context.Context, rejected string) (string, error) {
+	return m.obtain(ctx, true, rejected)
 }
 
 // obtain returns a usable access token. With force set the token is rotated
 // even when it has not expired yet; the rotation itself happens only once
 // per burst of concurrent callers.
-func (m *Manager) obtain(ctx context.Context, force bool) (string, error) {
+func (m *Manager) obtain(ctx context.Context, force bool, rejected string) (string, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		m.mu.Lock()
-		if !force && m.creds != nil && !creds.Expired(m.creds, m.leeway) {
+		leeway := m.leeway
+		if leeway <= 0 {
+			leeway = RefreshLeeway
+		}
+		if !force && m.creds != nil && !creds.Expired(m.creds, leeway) {
+			token := m.creds.AccessToken
+			m.mu.Unlock()
+			return token, nil
+		}
+		if force && rejected != "" && m.creds != nil && m.creds.AccessToken != rejected {
 			token := m.creds.AccessToken
 			m.mu.Unlock()
 			return token, nil
@@ -103,7 +128,7 @@ func (m *Manager) obtain(ctx context.Context, force bool) (string, error) {
 			m.inflight = wait
 			m.mu.Unlock()
 
-			err := m.refresh(ctx)
+			err := m.refresh(ctx, rejected)
 
 			m.mu.Lock()
 			m.inflight = nil
@@ -116,6 +141,7 @@ func (m *Manager) obtain(ctx context.Context, force bool) (string, error) {
 			}
 			// The token is fresh now, no need to force another rotation.
 			force = false
+			rejected = ""
 			continue
 		}
 		m.mu.Unlock()
@@ -133,17 +159,42 @@ func (m *Manager) obtain(ctx context.Context, force bool) (string, error) {
 		}
 		// Somebody else rotated the token, it is fresh now.
 		force = false
+		rejected = ""
 	}
 	return "", errors.New("qwen-sub-proxy: unable to obtain access token")
 }
 
 // refresh performs the network refresh and persists the new token pair. The
-// caller must not hold the mutex.
-func (m *Manager) refresh(ctx context.Context) error {
+// caller must not hold the mutex. The credential file lock keeps a second
+// process from exchanging the same refresh token.
+func (m *Manager) refresh(ctx context.Context, rejected string) error {
+	return creds.WithFileLock(m.path, func() error {
+		return m.refreshLocked(ctx, rejected)
+	})
+}
+
+func (m *Manager) refreshLocked(ctx context.Context, rejected string) error {
+	disk, err := creds.Load(m.path)
+	if err != nil {
+		return err
+	}
 	m.mu.Lock()
-	current := m.creds
+	leeway := m.leeway
+	memory := m.creds
 	m.mu.Unlock()
-	if current == nil || current.RefreshToken == "" {
+	if leeway <= 0 {
+		leeway = RefreshLeeway
+	}
+	if rejected != "" && disk.AccessToken != rejected {
+		m.adopt(disk)
+		return nil
+	}
+	if rejected == "" && memory != nil && disk.AccessToken != memory.AccessToken && !creds.Expired(disk, leeway) {
+		m.adopt(disk)
+		return nil
+	}
+	current := disk
+	if current.RefreshToken == "" {
 		return errors.New("qwen-sub-proxy: no refresh token, run `qwen-sub-proxy login`")
 	}
 
@@ -182,9 +233,13 @@ func (m *Manager) refresh(ctx context.Context) error {
 	if err := creds.Save(m.path, next); err != nil {
 		return err
 	}
+	m.adopt(next)
+	return nil
+}
+
+func (m *Manager) adopt(next *creds.Credentials) {
 	m.mu.Lock()
 	m.creds = next
 	m.reauthRequired = false
 	m.mu.Unlock()
-	return nil
 }

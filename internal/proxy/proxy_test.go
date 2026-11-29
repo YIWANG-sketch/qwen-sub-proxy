@@ -34,7 +34,7 @@ func (f *fakeTokens) AccessToken(context.Context) (string, error) {
 	return f.token, nil
 }
 
-func (f *fakeTokens) ForceRefresh(context.Context) (string, error) {
+func (f *fakeTokens) ForceRefresh(_ context.Context, _ string) (string, error) {
 	f.refreshCalls.Add(1)
 	if f.refreshErr != nil {
 		return "", f.refreshErr
@@ -119,16 +119,21 @@ func TestRejectsMissingOrWrongLocalKey(t *testing.T) {
 func TestPassesThroughUpstreamResponse(t *testing.T) {
 	tokens := &fakeTokens{token: "upstream-token"}
 	upstreamBody := `{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`
+	const requestBody = `{"model":"qwen3.8-flash","messages":[]}`
 	proxyServer, _ := newTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer upstream-token" {
 			t.Errorf("upstream authorization = %q", got)
+		}
+		gotBody, _ := io.ReadAll(r.Body)
+		if string(gotBody) != requestBody {
+			t.Errorf("upstream body = %s, want the original request", gotBody)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		io.WriteString(w, upstreamBody)
 	}, tokens)
 
-	resp := doRequest(t, http.MethodPost, proxyServer.URL+"/v1/chat/completions", testKey, `{"model":"qwen3.8-flash","messages":[]}`)
+	resp := doRequest(t, http.MethodPost, proxyServer.URL+"/v1/chat/completions", testKey, requestBody)
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

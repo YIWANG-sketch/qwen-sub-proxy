@@ -18,8 +18,10 @@ This tool stores OAuth credentials for a chat.qwen.ai subscription on the local 
 
 ## Hardening defaults
 
-- The server binds to `127.0.0.1` only and rejects requests whose peer address is not a loopback address.
-- Inbound requests require a per-installation bearer key that is compared in constant time.
-- The credential directory is created with mode `0700` and the credential file with mode `0600`.
-- Access and refresh tokens never appear in logs, in `/health` or in any other response.
-- The outbound `User-Agent` identifies this tool honestly; it does not impersonate the official Qwen client.
+- The server binds to `127.0.0.1` only and rejects requests whose peer address is not a loopback address. `serve` refuses a non-loopback `--host`.
+- Inbound inference requires a per-installation client key, compared in constant time. `/v1/messages` also accepts `x-api-key`. The client key cannot call `/admin`.
+- The admin API is off until a separate admin key is created with `qwen-sub-proxy admin-key` (or placed in `$HOME/admin-key`). It listens on the same loopback socket. The admin key cannot call inference. `GET /admin/v1/config` reports only whether a key is configured and its length.
+- The credential directory is created with mode `0700` and credential files with mode `0600`. Refresh takes an `flock` on `credentials.json.lock` so a second process does not rotate the same refresh token.
+- Access tokens, refresh tokens, the client key and the admin key never appear in logs, in `/health` or in `/admin/v1/config`.
+- The gateway client does not follow redirects unless `gateway.follow_redirects` is turned on, so the bearer token stays on the original host.
+- The outbound `User-Agent` identifies this tool honestly. A configured User-Agent that impersonates the official client is rejected and the previous value is kept.
