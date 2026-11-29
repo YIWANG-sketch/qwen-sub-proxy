@@ -197,3 +197,45 @@ func TestStreamEvents(t *testing.T) {
 		t.Fatal("usage cache was dropped")
 	}
 }
+
+func TestPrepareDropsPromptCacheKeyAndKeepsMarker(t *testing.T) {
+	body := []byte(`{"model":"qwen4-max","prompt_cache_key":"sess","metadata":{"sessionId":"s"},"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}`)
+	prepared, err := Prepare(body, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(prepared.Body)
+	if strings.Contains(text, "prompt_cache_key") || strings.Contains(text, "sessionId") || strings.Contains(text, "metadata") {
+		t.Fatalf("cache key or metadata was forwarded: %s", text)
+	}
+	if !strings.Contains(text, `"ttl":"1h"`) || !strings.Contains(text, `"cache_control"`) {
+		t.Fatalf("marker dropped: %s", text)
+	}
+
+	other, err := Prepare([]byte(`{"model":"qwen3.8-max","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"dev","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}`), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(other.Body), `"ttl"`) || !strings.Contains(string(other.Body), `"role":"developer"`) {
+		t.Fatalf("developer marker = %s", other.Body)
+	}
+}
+
+func TestCompletionUsageDoesNotInventCacheFields(t *testing.T) {
+	var buf strings.Builder
+	err := TranslateCompletion(&buf, "qwen3.8-max", []byte(`{"id":"c","model":"qwen3.8-max","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "cached_tokens") || strings.Contains(buf.String(), "cache_creation") {
+		t.Fatalf("invented cache usage: %s", buf.String())
+	}
+	buf.Reset()
+	err = TranslateCompletion(&buf, "qwen3.8-max", []byte(`{"id":"c","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"cached_tokens":0}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"cached_tokens":0`) {
+		t.Fatalf("present zero was dropped: %s", buf.String())
+	}
+}

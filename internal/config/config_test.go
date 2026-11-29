@@ -204,6 +204,9 @@ func TestMissingFileUsesDefaults(t *testing.T) {
 	if !cur.ClampThinkingBudget || !rt.PublicView().Thinking.ClampBudget {
 		t.Fatal("thinking budget clamp is off by default")
 	}
+	if cur.CacheMode != "off" || cur.CacheTTL != "5m" || rt.PublicView().Cache.Mode != "off" || rt.PublicView().Cache.TTL != "5m" {
+		t.Fatalf("cache defaults = %s %s", cur.CacheMode, cur.CacheTTL)
+	}
 	if cur.AdminKey != "" {
 		t.Fatal("admin key was generated")
 	}
@@ -327,6 +330,97 @@ func TestClampThinkingBudgetPrecedence(t *testing.T) {
 	}
 	if pinned.Current().ClampThinkingBudget {
 		t.Fatal("reload overrode the startup flag")
+	}
+}
+
+func TestCacheModePrecedence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"cache":{"mode":"auto","ttl":"1h"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := LoadFrom(LoadInputs{
+		Env:    map[string]string{EnvHome: dir, EnvClientKey: "k"},
+		Flags:  map[string]string{"home": dir, "config": path},
+		Logger: testLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.Current().CacheMode != "auto" || rt.Current().CacheTTL != "1h" {
+		t.Fatalf("file = %s %s", rt.Current().CacheMode, rt.Current().CacheTTL)
+	}
+	if err := os.WriteFile(path, []byte(`{"cache":{"mode":"off","ttl":"5m"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Reload(false); err != nil {
+		t.Fatal(err)
+	}
+	if rt.Current().CacheMode != "off" || rt.Current().CacheTTL != "5m" {
+		t.Fatal("hot reload did not apply the file")
+	}
+
+	envWins, err := LoadFrom(LoadInputs{
+		Env: map[string]string{
+			EnvHome:      dir,
+			EnvClientKey: "k",
+			EnvCacheMode: "auto",
+			EnvCacheTTL:  "1h",
+		},
+		Flags:  map[string]string{"home": dir, "config": path},
+		Logger: testLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envWins.Current().CacheMode != "auto" || envWins.Current().CacheTTL != "1h" {
+		t.Fatal("env lost to the file")
+	}
+	if _, err := LoadFrom(LoadInputs{
+		Env: map[string]string{
+			EnvHome:      dir,
+			EnvClientKey: "k",
+			EnvCacheMode: "sometimes",
+		},
+		Flags:  map[string]string{"home": dir},
+		Logger: testLogger(),
+	}); err == nil {
+		t.Fatal("invalid cache mode was accepted")
+	}
+
+	pinned, err := LoadFrom(LoadInputs{
+		Env: map[string]string{
+			EnvHome:      dir,
+			EnvClientKey: "k",
+			EnvCacheMode: "auto",
+			EnvCacheTTL:  "1h",
+		},
+		Flags: map[string]string{
+			"home":       dir,
+			"config":     path,
+			"cache-mode": "off",
+			"cache-ttl":  "5m",
+		},
+		Logger: testLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned.Current().CacheMode != "off" || pinned.Current().CacheTTL != "5m" {
+		t.Fatal("flag lost to env")
+	}
+	if err := os.WriteFile(path, []byte(`{"cache":{"mode":"auto","ttl":"1h"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.Reload(false); err != nil {
+		t.Fatal(err)
+	}
+	if pinned.Current().CacheMode != "off" || pinned.Current().CacheTTL != "5m" {
+		t.Fatal("reload overrode the startup flag")
+	}
+	view := pinned.PublicView()
+	if view.Cache.Mode != "off" || view.Cache.TTL != "5m" {
+		t.Fatalf("public view = %+v", view.Cache)
 	}
 }
 

@@ -68,6 +68,10 @@ type requestDoc struct {
 	Stream             bool            `json:"stream"`
 	Truncation         json.RawMessage `json:"truncation"`
 	PreviousResponseID json.RawMessage `json:"previous_response_id"`
+	// PromptCacheKey is accepted and dropped. The subscription CLI only adds
+	// it for the official OpenAI endpoint, and this gateway's cache is a
+	// prefix cache rather than a keyed cache.
+	PromptCacheKey string `json:"prompt_cache_key"`
 }
 
 // Prepare converts a Responses request into a Chat Completions body.
@@ -83,10 +87,12 @@ func Prepare(body []byte, opt Options) (*Prepared, error) {
 	if !isEmptyJSON(req.PreviousResponseID) {
 		return nil, &Error{Status: 400, Code: "unsupported_field", Message: "previous_response_id is not supported; send the full input"}
 	}
-	messages, err := buildMessages(req.Instructions, req.Input)
+	_ = req.PromptCacheKey
+	messages, err := buildMessages(req.Model, req.Instructions, req.Input)
 	if err != nil {
 		return nil, err
 	}
+	convert.TrimCacheMarkers(messages)
 	tools, err := buildTools(req.Tools)
 	if err != nil {
 		return nil, err
@@ -160,7 +166,7 @@ func isEmptyJSON(raw json.RawMessage) bool {
 	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`))
 }
 
-func buildMessages(instructions string, input json.RawMessage) ([]convert.ChatMessage, error) {
+func buildMessages(model, instructions string, input json.RawMessage) ([]convert.ChatMessage, error) {
 	var messages []convert.ChatMessage
 	if strings.TrimSpace(instructions) != "" {
 		messages = append(messages, convert.ChatMessage{Role: "system", Content: instructions})
@@ -183,7 +189,7 @@ func buildMessages(instructions string, input json.RawMessage) ([]convert.ChatMe
 	}
 	var pending string
 	for _, raw := range items {
-		item, err := parseItem(raw)
+		item, err := parseItem(raw, model)
 		if err != nil {
 			return nil, err
 		}
@@ -246,7 +252,7 @@ type parsedItem struct {
 	output    string
 }
 
-func parseItem(raw json.RawMessage) (*parsedItem, error) {
+func parseItem(raw json.RawMessage, model string) (*parsedItem, error) {
 	var head struct {
 		Type      string          `json:"type"`
 		Role      string          `json:"role"`
@@ -272,7 +278,7 @@ func parseItem(raw json.RawMessage) (*parsedItem, error) {
 		default:
 			return nil, &Error{Status: 400, Code: "unknown_role", Message: fmt.Sprintf("unknown role %q", head.Role)}
 		}
-		content, err := messageContent(head.Content)
+		content, err := messageContent(head.Content, model)
 		if err != nil {
 			return nil, err
 		}
@@ -302,7 +308,7 @@ func parseItem(raw json.RawMessage) (*parsedItem, error) {
 	}
 }
 
-func messageContent(raw json.RawMessage) (any, error) {
+func messageContent(raw json.RawMessage, model string) (any, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
@@ -320,11 +326,17 @@ func messageContent(raw json.RawMessage) (any, error) {
 	}
 	var out []any
 	onlyText := true
+	marked := false
 	var texts []string
 	for _, part := range parts {
-		converted, text, isText, err := convertPart(part)
+		converted, text, isText, err := convertPart(part, model)
 		if err != nil {
 			return nil, err
+		}
+		if obj, ok := converted.(map[string]any); ok {
+			if _, has := obj["cache_control"]; has {
+				marked = true
+			}
 		}
 		if !isText {
 			onlyText = false
@@ -333,31 +345,41 @@ func messageContent(raw json.RawMessage) (any, error) {
 		}
 		out = append(out, converted)
 	}
-	if onlyText {
+	if onlyText && !marked {
 		return strings.Join(texts, ""), nil
 	}
 	return out, nil
 }
 
-func convertPart(raw json.RawMessage) (any, string, bool, error) {
+func convertPart(raw json.RawMessage, model string) (any, string, bool, error) {
 	var part struct {
-		Type     string          `json:"type"`
-		Text     string          `json:"text"`
-		ImageURL json.RawMessage `json:"image_url"`
-		URL      string          `json:"url"`
+		Type         string          `json:"type"`
+		Text         string          `json:"text"`
+		ImageURL     json.RawMessage `json:"image_url"`
+		URL          string          `json:"url"`
+		CacheControl json.RawMessage `json:"cache_control"`
 	}
 	if err := json.Unmarshal(raw, &part); err != nil {
 		return nil, "", false, &Error{Status: 400, Code: "invalid_content", Message: "content part must be an object"}
 	}
+	marker := convert.AcceptCacheControl(part.CacheControl, model)
 	switch part.Type {
 	case "input_text", "output_text", "text":
-		return map[string]any{"type": "text", "text": part.Text}, part.Text, true, nil
+		obj := map[string]any{"type": "text", "text": part.Text}
+		if marker != nil {
+			obj["cache_control"] = marker
+		}
+		return obj, part.Text, true, nil
 	case "input_image":
 		url, err := imageURL(part.ImageURL, part.URL)
 		if err != nil {
 			return nil, "", false, err
 		}
-		return map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}}, "", false, nil
+		obj := map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}}
+		if marker != nil {
+			obj["cache_control"] = marker
+		}
+		return obj, "", false, nil
 	case "input_file", "input_video", "video", "video_url", "pdf":
 		return nil, "", false, &Error{Status: 400, Code: "unsupported_modality", Message: "unsupported modality"}
 	default:
@@ -603,8 +625,8 @@ func usageObject(usage *convert.Usage) map[string]any {
 		"input_tokens":  usage.PromptTokens,
 		"output_tokens": usage.CompletionTokens,
 	}
-	if usage.PromptTokensDetails != nil {
-		out["input_tokens_details"] = map[string]any{"cached_tokens": usage.PromptTokensDetails.CachedTokens}
+	if n, ok := usage.CacheRead(); ok {
+		out["input_tokens_details"] = map[string]any{"cached_tokens": n}
 	}
 	return out
 }

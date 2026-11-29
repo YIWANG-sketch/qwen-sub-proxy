@@ -133,6 +133,35 @@ func TestNormalizeDoesNotMapReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestNormalizeLeavesUntouchedBodyIntact(t *testing.T) {
+	body := []byte("{\n  \"model\": \"m\", \"messages\": [{\"role\": \"user\", \"content\": \"a<b\"}], \"tools\": [{\"type\":\"function\",\"function\":{\"parameters\":{\"z\":1,\"a\":2},\"name\":\"t\"}}]\n}")
+	out, err := Apply(body, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(body) {
+		t.Fatalf("rewrote an untouched body:\n%s", out)
+	}
+}
+
+func TestNormalizeKeepsKeyOrderWhenItAddsFields(t *testing.T) {
+	body := []byte(`{"tools":[{"type":"function","function":{"parameters":{"z":1,"a":2},"name":"t"}}],"model":"m","stream":true,"messages":[{"role":"user","content":"a<b"}]}`)
+	out, err := Apply(body, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if !strings.Contains(text, `"z":1,"a":2`) || strings.Contains(text, `\u003c`) {
+		t.Fatalf("nested order or text changed: %s", text)
+	}
+	if strings.Index(text, `"tools"`) > strings.Index(text, `"model"`) {
+		t.Fatalf("top-level keys were sorted: %s", text)
+	}
+	if !strings.Contains(text, `"include_usage":true`) {
+		t.Fatalf("stream_options missing: %s", text)
+	}
+}
+
 func TestNormalizeRejectsUnknownRole(t *testing.T) {
 	_, err := Apply([]byte(`{"model":"m","messages":[{"role":"critic","content":"x"}]}`), Options{})
 	api, ok := err.(*Error)

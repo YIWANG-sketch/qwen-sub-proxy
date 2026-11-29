@@ -80,10 +80,12 @@ func Prepare(body []byte, opt Options) (*Prepared, error) {
 	if err := json.Unmarshal(raw["max_tokens"], &maxTokens); err != nil || maxTokens <= 0 {
 		return nil, &Error{Status: 400, Code: "invalid_max_tokens", Message: "max_tokens must be a positive integer"}
 	}
-	messages, err := buildMessages(raw["system"], raw["messages"])
+	messages, err := buildMessages(model, raw["system"], raw["messages"])
 	if err != nil {
 		return nil, err
 	}
+	messages = convert.ApplyToolCache(messages, raw["tools"], model)
+	convert.TrimCacheMarkers(messages)
 	stream := false
 	if value, ok := raw["stream"]; ok {
 		_ = json.Unmarshal(value, &stream)
@@ -180,9 +182,9 @@ func applyThinking(chat map[string]any, model string, raw json.RawMessage, opt O
 	return nil
 }
 
-func buildMessages(system, messages json.RawMessage) ([]convert.ChatMessage, error) {
+func buildMessages(model string, system, messages json.RawMessage) ([]convert.ChatMessage, error) {
 	var out []convert.ChatMessage
-	systemMessages, err := systemMessages(system)
+	systemMessages, err := systemMessages(system, model)
 	if err != nil {
 		return nil, err
 	}
@@ -200,13 +202,13 @@ func buildMessages(system, messages json.RawMessage) ([]convert.ChatMessage, err
 	for _, item := range items {
 		switch item.Role {
 		case "user":
-			converted, err := userContent(item.Content)
+			converted, err := userContent(item.Content, model)
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, converted...)
 		case "assistant":
-			converted, err := assistantContent(item.Content)
+			converted, err := assistantContent(item.Content, model)
 			if err != nil {
 				return nil, err
 			}
@@ -218,7 +220,7 @@ func buildMessages(system, messages json.RawMessage) ([]convert.ChatMessage, err
 	return out, nil
 }
 
-func systemMessages(raw json.RawMessage) ([]convert.ChatMessage, error) {
+func systemMessages(raw json.RawMessage, model string) ([]convert.ChatMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
@@ -240,8 +242,9 @@ func systemMessages(raw json.RawMessage) ([]convert.ChatMessage, error) {
 	var out []convert.ChatMessage
 	for _, block := range blocks {
 		var part struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type         string          `json:"type"`
+			Text         string          `json:"text"`
+			CacheControl json.RawMessage `json:"cache_control"`
 		}
 		if err := json.Unmarshal(block, &part); err != nil {
 			return nil, &Error{Status: 400, Code: "invalid_system", Message: "system block must be an object"}
@@ -249,12 +252,16 @@ func systemMessages(raw json.RawMessage) ([]convert.ChatMessage, error) {
 		if part.Type != "text" {
 			return nil, &Error{Status: 400, Code: "unsupported_block", Message: "unsupported system block"}
 		}
-		out = append(out, convert.ChatMessage{Role: "system", Content: part.Text})
+		msg := convert.ChatMessage{Role: "system", Content: part.Text}
+		if marker := convert.AcceptCacheControl(part.CacheControl, model); marker != nil {
+			msg = convert.StampMessage(msg, marker)
+		}
+		out = append(out, msg)
 	}
 	return out, nil
 }
 
-func userContent(raw json.RawMessage) ([]convert.ChatMessage, error) {
+func userContent(raw json.RawMessage, model string) ([]convert.ChatMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return []convert.ChatMessage{{Role: "user", Content: ""}}, nil
@@ -274,12 +281,13 @@ func userContent(raw json.RawMessage) ([]convert.ChatMessage, error) {
 	var parts []any
 	var texts []string
 	onlyText := true
+	marked := false
 	flush := func() {
 		if len(parts) == 0 {
 			return
 		}
 		var content any
-		if onlyText {
+		if onlyText && !marked {
 			content = strings.Join(texts, "")
 		} else {
 			content = parts
@@ -288,6 +296,7 @@ func userContent(raw json.RawMessage) ([]convert.ChatMessage, error) {
 		parts = nil
 		texts = nil
 		onlyText = true
+		marked = false
 	}
 	for _, block := range blocks {
 		var kind struct {
@@ -299,12 +308,17 @@ func userContent(raw json.RawMessage) ([]convert.ChatMessage, error) {
 		switch kind.Type {
 		case "text":
 			var part struct {
-				Text string `json:"text"`
+				Text         string          `json:"text"`
+				CacheControl json.RawMessage `json:"cache_control"`
 			}
 			if err := json.Unmarshal(block, &part); err != nil {
 				return nil, &Error{Status: 400, Code: "invalid_content", Message: "text block is invalid"}
 			}
-			parts = append(parts, map[string]any{"type": "text", "text": part.Text})
+			marker := convert.AcceptCacheControl(part.CacheControl, model)
+			if marker != nil {
+				marked = true
+			}
+			parts = append(parts, convert.TextPart{Type: "text", Text: part.Text, CacheControl: marker})
 			texts = append(texts, part.Text)
 		case "image":
 			url, err := imageURL(block)
@@ -312,10 +326,19 @@ func userContent(raw json.RawMessage) ([]convert.ChatMessage, error) {
 				return nil, err
 			}
 			onlyText = false
-			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}})
+			image := map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}}
+			var tagged struct {
+				CacheControl json.RawMessage `json:"cache_control"`
+			}
+			_ = json.Unmarshal(block, &tagged)
+			if marker := convert.AcceptCacheControl(tagged.CacheControl, model); marker != nil {
+				image["cache_control"] = marker
+				marked = true
+			}
+			parts = append(parts, image)
 		case "tool_result":
 			flush()
-			msg, err := toolResult(block)
+			msg, err := toolResult(block, model)
 			if err != nil {
 				return nil, err
 			}
@@ -356,19 +379,61 @@ func imageURL(raw json.RawMessage) (string, error) {
 	}
 }
 
-func toolResult(raw json.RawMessage) (convert.ChatMessage, error) {
+func toolResult(raw json.RawMessage, model string) (convert.ChatMessage, error) {
 	var block struct {
-		ToolUseID string          `json:"tool_use_id"`
-		Content   json.RawMessage `json:"content"`
+		ToolUseID    string          `json:"tool_use_id"`
+		Content      json.RawMessage `json:"content"`
+		CacheControl json.RawMessage `json:"cache_control"`
 	}
 	if err := json.Unmarshal(raw, &block); err != nil || block.ToolUseID == "" {
 		return convert.ChatMessage{}, &Error{Status: 400, Code: "invalid_tool_result", Message: "tool_result requires tool_use_id"}
 	}
-	text, err := toolResultText(block.Content)
+	content, err := toolResultContent(block.Content, model)
 	if err != nil {
 		return convert.ChatMessage{}, err
 	}
-	return convert.ChatMessage{Role: "tool", ToolCallID: block.ToolUseID, Content: text}, nil
+	msg := convert.ChatMessage{Role: "tool", ToolCallID: block.ToolUseID, Content: content}
+	if marker := convert.AcceptCacheControl(block.CacheControl, model); marker != nil {
+		msg = convert.StampMessage(msg, marker)
+	}
+	return msg, nil
+}
+
+func toolResultContent(raw json.RawMessage, model string) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] == '"' {
+		return toolResultText(raw)
+	}
+	var blocks []json.RawMessage
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return nil, &Error{Status: 400, Code: "invalid_tool_result", Message: "tool_result content must be a string or text blocks"}
+	}
+	marked := false
+	var parts []any
+	var b strings.Builder
+	for _, block := range blocks {
+		var part struct {
+			Type         string          `json:"type"`
+			Text         string          `json:"text"`
+			CacheControl json.RawMessage `json:"cache_control"`
+		}
+		if err := json.Unmarshal(block, &part); err != nil {
+			return nil, &Error{Status: 400, Code: "invalid_tool_result", Message: "tool_result content must be a string or text blocks"}
+		}
+		if part.Type != "text" {
+			return nil, &Error{Status: 400, Code: "unsupported_block", Message: "unsupported tool_result block"}
+		}
+		marker := convert.AcceptCacheControl(part.CacheControl, model)
+		if marker != nil {
+			marked = true
+		}
+		parts = append(parts, convert.TextPart{Type: "text", Text: part.Text, CacheControl: marker})
+		b.WriteString(part.Text)
+	}
+	if !marked {
+		return b.String(), nil
+	}
+	return parts, nil
 }
 
 func toolResultText(raw json.RawMessage) (string, error) {
@@ -400,7 +465,7 @@ func toolResultText(raw json.RawMessage) (string, error) {
 	return b.String(), nil
 }
 
-func assistantContent(raw json.RawMessage) (convert.ChatMessage, error) {
+func assistantContent(raw json.RawMessage, model string) (convert.ChatMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return convert.ChatMessage{Role: "assistant", Content: nil}, nil
@@ -417,8 +482,11 @@ func assistantContent(raw json.RawMessage) (convert.ChatMessage, error) {
 		return convert.ChatMessage{}, &Error{Status: 400, Code: "invalid_content", Message: "assistant content must be a string or an array"}
 	}
 	var texts []string
+	var textParts []any
 	var reasoning []string
 	var calls []convert.ToolCall
+	marked := false
+	var toolMarker *convert.CacheControl
 	for _, block := range blocks {
 		var kind struct {
 			Type string `json:"type"`
@@ -429,12 +497,18 @@ func assistantContent(raw json.RawMessage) (convert.ChatMessage, error) {
 		switch kind.Type {
 		case "text":
 			var part struct {
-				Text string `json:"text"`
+				Text         string          `json:"text"`
+				CacheControl json.RawMessage `json:"cache_control"`
 			}
 			if err := json.Unmarshal(block, &part); err != nil {
 				return convert.ChatMessage{}, &Error{Status: 400, Code: "invalid_content", Message: "text block is invalid"}
 			}
+			marker := convert.AcceptCacheControl(part.CacheControl, model)
+			if marker != nil {
+				marked = true
+			}
 			texts = append(texts, part.Text)
+			textParts = append(textParts, convert.TextPart{Type: "text", Text: part.Text, CacheControl: marker})
 		case "thinking":
 			var part struct {
 				Thinking string `json:"thinking"`
@@ -447,12 +521,16 @@ func assistantContent(raw json.RawMessage) (convert.ChatMessage, error) {
 			return convert.ChatMessage{}, &Error{Status: 400, Code: "unsupported_block", Message: "redacted_thinking cannot be replayed"}
 		case "tool_use":
 			var part struct {
-				ID    string          `json:"id"`
-				Name  string          `json:"name"`
-				Input json.RawMessage `json:"input"`
+				ID           string          `json:"id"`
+				Name         string          `json:"name"`
+				Input        json.RawMessage `json:"input"`
+				CacheControl json.RawMessage `json:"cache_control"`
 			}
 			if err := json.Unmarshal(block, &part); err != nil || part.ID == "" || part.Name == "" {
 				return convert.ChatMessage{}, &Error{Status: 400, Code: "invalid_tool_use", Message: "tool_use requires id and name"}
+			}
+			if marker := convert.AcceptCacheControl(part.CacheControl, model); marker != nil {
+				toolMarker = marker
 			}
 			args := "{}"
 			if trimmed := bytes.TrimSpace(part.Input); len(trimmed) > 0 {
@@ -471,10 +549,16 @@ func assistantContent(raw json.RawMessage) (convert.ChatMessage, error) {
 		}
 	}
 	msg := convert.ChatMessage{Role: "assistant", ReasoningContent: strings.Join(reasoning, "")}
-	if len(texts) == 0 {
+	switch {
+	case len(texts) == 0:
 		msg.Content = nil
-	} else {
+	case marked:
+		msg.Content = textParts
+	default:
 		msg.Content = strings.Join(texts, "")
+	}
+	if toolMarker != nil {
+		msg = convert.StampMessage(msg, toolMarker)
 	}
 	msg.ToolCalls = calls
 	return msg, nil
@@ -628,8 +712,11 @@ func usageObject(usage *convert.Usage) map[string]any {
 		"input_tokens":  usage.PromptTokens,
 		"output_tokens": usage.CompletionTokens,
 	}
-	if usage.PromptTokensDetails != nil {
-		out["cache_read_input_tokens"] = usage.PromptTokensDetails.CachedTokens
+	if n, ok := usage.CacheRead(); ok {
+		out["cache_read_input_tokens"] = n
+	}
+	if n, ok := usage.CacheCreation(); ok {
+		out["cache_creation_input_tokens"] = n
 	}
 	return out
 }

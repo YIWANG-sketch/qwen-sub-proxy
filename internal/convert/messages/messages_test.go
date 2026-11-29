@@ -139,6 +139,86 @@ func TestPrepareClampsInjectedEffortAndTinyLimit(t *testing.T) {
 	}
 }
 
+func TestPrepareMapsCacheControl(t *testing.T) {
+	body := []byte(`{
+		"model":"qwen4-max",
+		"max_tokens":128,
+		"system":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+		"messages":[{"role":"user","content":[
+			{"type":"text","text":"a","cache_control":{"type":"ephemeral"}},
+			{"type":"text","text":"b","cache_control":{"type":"ephemeral"}},
+			{"type":"text","text":"c","cache_control":{"type":"ephemeral"}},
+			{"type":"text","text":"d","cache_control":{"type":"persistent"}}
+		]}],
+		"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}},"cache_control":{"type":"ephemeral","ttl":"1h"}}]
+	}`)
+	prepared, err := Prepare(body, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(prepared.Body)
+	if strings.Count(text, `"cache_control"`) != 4 {
+		t.Fatalf("marker count = %d\n%s", strings.Count(text, `"cache_control"`), text)
+	}
+	if !strings.Contains(text, `"ttl":"1h"`) {
+		t.Fatalf("qwen4 ttl dropped: %s", text)
+	}
+	if strings.Contains(text, "persistent") {
+		t.Fatalf("non-ephemeral marker forwarded: %s", text)
+	}
+	var chat struct {
+		Tools []struct {
+			Function struct {
+				Parameters json.RawMessage `json:"parameters"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(prepared.Body, &chat); err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Tools) != 1 || !strings.Contains(string(chat.Tools[0].Function.Parameters), `"z"`) {
+		t.Fatalf("tools = %s", prepared.Body)
+	}
+	params := string(chat.Tools[0].Function.Parameters)
+	if strings.Index(params, `"z"`) > strings.Index(params, `"a"`) {
+		t.Fatalf("tool schema was reordered: %s", params)
+	}
+
+	plain := []byte(`{"model":"qwen3.8-max","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","cache_control":{"type":"ephemeral","ttl":"1h"}}]}`)
+	moved, err := Prepare(plain, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(moved.Body), `"ttl"`) {
+		t.Fatalf("non-qwen4 kept ttl: %s", moved.Body)
+	}
+	var movedChat struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(moved.Body, &movedChat); err != nil {
+		t.Fatal(err)
+	}
+	if len(movedChat.Messages) != 1 || movedChat.Messages[0].Role != "user" {
+		t.Fatalf("invented a system message: %s", moved.Body)
+	}
+	if strings.Contains(string(moved.Body), "cache_control") {
+		t.Fatalf("tool marker was kept without a system message: %s", moved.Body)
+	}
+
+	withSystem := []byte(`{"model":"qwen3.8-max","max_tokens":16,"system":"rules","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","cache_control":{"type":"ephemeral"}}]}`)
+	stamped, err := Prepare(withSystem, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(stamped.Body), `"cache_control"`) != 1 || !strings.Contains(string(stamped.Body), `"text":"rules"`) {
+		t.Fatalf("tool marker was not moved onto system: %s", stamped.Body)
+	}
+}
+
 func TestPrepareRejectsRedactedThinking(t *testing.T) {
 	body := []byte(`{"model":"m","max_tokens":8,"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"sig"}]}]}`)
 	_, err := Prepare(body, Options{})
@@ -208,5 +288,44 @@ func TestStreamEvents(t *testing.T) {
 	}
 	if !strings.Contains(text, `"cache_read_input_tokens":2`) {
 		t.Fatal("cache read tokens missing")
+	}
+	start := text[:strings.Index(text, "event: content_block_start")]
+	if strings.Contains(start, "cache_read_input_tokens") || strings.Contains(start, "cache_creation_input_tokens") {
+		t.Fatal("message_start invented cache usage")
+	}
+}
+
+func TestStreamUsageOmitsAbsentCacheFields(t *testing.T) {
+	upstream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		``,
+		`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0,"cache_creation_input_tokens":8}}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	var buf strings.Builder
+	if err := TranslateStream(&buf, "qwen3.8-max", strings.NewReader(upstream)); err != nil {
+		t.Fatal(err)
+	}
+	text := buf.String()
+	if !strings.Contains(text, `"cache_read_input_tokens":0`) || !strings.Contains(text, `"cache_creation_input_tokens":8`) {
+		t.Fatalf("usage = %s", text)
+	}
+
+	bare := strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		``,
+		`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	buf.Reset()
+	if err := TranslateStream(&buf, "qwen3.8-max", strings.NewReader(bare)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "cache_read_input_tokens") || strings.Contains(buf.String(), "cache_creation_input_tokens") {
+		t.Fatalf("absent details were invented: %s", buf.String())
 	}
 }

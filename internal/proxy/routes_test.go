@@ -432,6 +432,67 @@ func TestProbeFallsBackToConversion(t *testing.T) {
 	}
 }
 
+func TestProbeTreatsEndpointUnavailableAsUnsupported(t *testing.T) {
+	testProbeForbidden(t, `{"error":{"message":"no","type":"permission_error","code":"endpoint_not_available"}}`, 1)
+}
+
+func TestProbeDoesNotRememberOtherForbidden(t *testing.T) {
+	testProbeForbidden(t, `{"error":{"message":"quota","code":"insufficient_quota"}}`, 2)
+}
+
+func testProbeForbidden(t *testing.T, forbidden string, want int) {
+	t.Helper()
+	tokens := &fakeTokens{token: "upstream-token"}
+	var paths []string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/responses" {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, forbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"chatcmpl","choices":[{"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}`)
+	}))
+	defer gw.Close()
+	client := gateway.NewClient("qwen-sub-proxy/test")
+	client.BaseURL = gw.URL
+	server := New(Options{
+		ClientKey: testKey,
+		Tokens:    tokens,
+		Gateway:   client,
+		Current: func() config.Settings {
+			return config.Settings{
+				ResponsesMode:  "probe",
+				MessagesMode:   "convert",
+				ChatMode:       "passthrough",
+				MaxBodyBytes:   1 << 20,
+				GatewayBaseURL: gw.URL,
+				UserAgent:      "qwen-sub-proxy/test",
+			}
+		},
+	})
+	proxyServer := httptest.NewServer(server.Handler())
+	defer proxyServer.Close()
+	for _, input := range []string{"hello", "again"} {
+		resp := doRequest(t, http.MethodPost, proxyServer.URL+"/v1/responses", testKey, `{"model":"qwen3.8-max","input":"`+input+`"}`)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pong") {
+			t.Fatalf("status=%d body=%s paths=%v", resp.StatusCode, body, paths)
+		}
+	}
+	native := 0
+	for _, path := range paths {
+		if path == "/responses" {
+			native++
+		}
+	}
+	if native != want {
+		t.Fatalf("probe calls = %d, want %d (paths %v)", native, want, paths)
+	}
+}
+
 func gatewayClient(t *testing.T, upstream http.HandlerFunc) *gateway.Client {
 	t.Helper()
 	server := httptest.NewServer(upstream)

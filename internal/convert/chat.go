@@ -26,12 +26,24 @@ type ToolFunction struct {
 }
 
 // Usage is the subset of chat usage the translators forward.
+// Pointers distinguish a present zero from a key the gateway did not send.
 type Usage struct {
-	PromptTokens        int `json:"prompt_tokens"`
-	CompletionTokens    int `json:"completion_tokens"`
-	PromptTokensDetails *struct {
-		CachedTokens int `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
+	PromptTokens        int            `json:"prompt_tokens"`
+	CompletionTokens    int            `json:"completion_tokens"`
+	PromptTokensDetails *PromptDetails `json:"prompt_tokens_details,omitempty"`
+	// TopCachedTokens is the older top-level alias Qwen Code still accepts.
+	TopCachedTokens *int `json:"cached_tokens,omitempty"`
+}
+
+// PromptDetails is usage.prompt_tokens_details.
+// cache_creation_input_tokens is the Model Studio name. cache_write_tokens
+// is the alias Qwen Code reads. cache_type is kept when a gateway sends it
+// and is not invented when it does not.
+type PromptDetails struct {
+	CachedTokens             *int    `json:"cached_tokens,omitempty"`
+	CacheCreationInputTokens *int    `json:"cache_creation_input_tokens,omitempty"`
+	CacheWriteTokens         *int    `json:"cache_write_tokens,omitempty"`
+	CacheType                *string `json:"cache_type,omitempty"`
 }
 
 // Completion is a non-streaming chat completion.

@@ -10,6 +10,7 @@ import (
 	"io"
 
 	"qwen-sub-proxy/internal/convert"
+	"qwen-sub-proxy/internal/convert/ordered"
 )
 
 // Options controls which missing fields are filled.
@@ -46,8 +47,10 @@ func (e *Error) APICode() string {
 }
 
 // Apply validates a chat body and fills missing stream, thinking and output
-// fields. The returned JSON is a re-encoded object, so callers must not use
-// it for the passthrough path.
+// fields. A body that needs no change is returned byte for byte. A body that
+// does change keeps the client's key order; only the added or replaced fields
+// move. Callers that need an exact passthrough still use the chat handler's
+// surgical budget clamp instead of this function.
 func Apply(body []byte, opt Options) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
@@ -61,9 +64,25 @@ func Apply(body []byte, opt Options) ([]byte, error) {
 	if err := validateMessages(root["messages"]); err != nil {
 		return nil, err
 	}
+	edits := map[string]fieldEdit{}
+	order := []string{}
+	set := func(key string, val *ordered.Value) {
+		if _, ok := edits[key]; !ok {
+			order = append(order, key)
+		}
+		edits[key] = fieldEdit{val: val}
+	}
+	drop := func(key string) {
+		if _, ok := edits[key]; !ok {
+			order = append(order, key)
+		}
+		edits[key] = fieldEdit{del: true}
+	}
+
 	model, _ := root["model"].(string)
 	if stream, _ := root["stream"].(bool); stream {
 		if _, ok := root["stream_options"]; !ok {
+			set("stream_options", ordered.Obj(ordered.Field("include_usage", ordered.Bool(true))))
 			root["stream_options"] = map[string]any{"include_usage": true}
 		}
 	}
@@ -71,8 +90,10 @@ func Apply(body []byte, opt Options) ([]byte, error) {
 	_, hasBudget := root["thinking_budget"]
 	if !hasThinking && !hasBudget && opt.InjectThinking {
 		enabled, budget, has := convert.ThinkingBudget(model, opt.Effort)
+		set("enable_thinking", ordered.Bool(enabled))
 		root["enable_thinking"] = enabled
 		if has {
+			set("thinking_budget", ordered.Int(int64(budget)))
 			root["thinking_budget"] = budget
 		}
 	}
@@ -81,13 +102,55 @@ func Apply(body []byte, opt Options) ([]byte, error) {
 	if !hasMax && !hasCompletionMax && opt.ApplyOutputCap {
 		thinking, _ := root["enable_thinking"].(bool)
 		if cap := convert.OutputCap(model, thinking); cap > 0 {
+			set("max_tokens", ordered.Int(int64(cap)))
 			root["max_tokens"] = cap
 		}
 	}
-	if !opt.AllowBudgetAboveLimit {
-		convert.FitThinkingBudget(root)
+	if !opt.AllowBudgetAboveLimit && convert.FitThinkingBudget(root) {
+		if value, ok := root["thinking_budget"]; ok {
+			number, ok := jsonInt(value)
+			if !ok {
+				return nil, &Error{Status: 400, Code: "invalid_body", Message: "thinking_budget is not an integer"}
+			}
+			set("thinking_budget", number)
+		} else {
+			drop("thinking_budget")
+		}
 	}
-	return convert.Marshal(root)
+	if len(order) == 0 {
+		return body, nil
+	}
+	node, err := ordered.Parse(body)
+	if err != nil || !node.IsObject() {
+		return nil, &Error{Status: 400, Code: "invalid_body", Message: "request body must be a JSON object"}
+	}
+	for _, key := range order {
+		edit := edits[key]
+		if edit.del {
+			node.Delete(key)
+			continue
+		}
+		node.Set(key, edit.val)
+	}
+	return node.Marshal()
+}
+
+type fieldEdit struct {
+	val *ordered.Value
+	del bool
+}
+
+func jsonInt(value any) (*ordered.Value, bool) {
+	switch n := value.(type) {
+	case int:
+		return ordered.Int(int64(n)), true
+	case int64:
+		return ordered.Int(n), true
+	case json.Number:
+		return ordered.Raw(n.String()), true
+	default:
+		return nil, false
+	}
 }
 
 func validateMessages(value any) error {

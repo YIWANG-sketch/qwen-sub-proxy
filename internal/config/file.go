@@ -56,6 +56,10 @@ type fileDoc struct {
 		DefaultEffort *string `json:"default_effort"`
 		ClampBudget   *bool   `json:"clamp_budget"`
 	} `json:"thinking"`
+	Cache *struct {
+		Mode *string `json:"mode"`
+		TTL  *string `json:"ttl"`
+	} `json:"cache"`
 	Limits *struct {
 		ApplyOutputCap *bool `json:"apply_output_cap"`
 	} `json:"limits"`

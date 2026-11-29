@@ -43,7 +43,9 @@
     │     upstream.responses = convert（默认）
     │                       或 probe：进程内对每个模型试一次原生
     │                          2xx → 该模型以后透传
-    │                          404/405/400 → 记住失败，走转换
+    │                          400/404/405 → 记住失败，走转换
+    │                          403 且 code=endpoint_not_available → 同样记住失败
+    │                          其他 403、402、429 → 这次走转换，下次再探
     │
     └─ POST /v1/messages
           同上，upstream.messages
@@ -59,9 +61,9 @@
 | 没有 `enable_thinking` 且配置 `thinking.inject=true` | CLI 表：默认 medium。`qwen3.8-*` 与其他非 `qwen4-max` 为 16384；`qwen4-max` 为 131072。关闭则 `enable_thinking:false` 且不带 budget。表见对照文档第 5 节 |
 | 没有输出上限且 `limits.apply_output_cap=true` | `qwen3.<digit>*` → 65536；`qwen4-max*` 思考 262144、非思考 131072；其余 `qwen*` → 32768 |
 
-`thinking.inject` 和 `limits.apply_output_cap` 默认 **false**，这样打开 `normalize` 也不会突然给老客户端加思考预算。不注入 `metadata`、`cache_control`、`reasoning_effort`、`X-DashScope-*`，也不改 User-Agent。dsh 关于 `reasoning_effort` 和 `cache_control` 的说法只在 live 清单通过之后，才允许加一个默认关闭的开关。
+`thinking.inject` 和 `limits.apply_output_cap` 默认 **false**，这样打开 `normalize` 也不会突然给老客户端加思考预算。不注入 `metadata`、`reasoning_effort`、`prompt_cache_key`、`X-DashScope-*`，也不改 User-Agent。显式 `cache_control` 由 `cache.mode` 控制，默认 **off**：透传保持客户端字节，包括客户端自己带的标记，代理不另打。`auto` 才按 Qwen Code 的 DashScope provider 补标记（第一条 system；流式再加最后一条消息）。2026-11-29 的订阅网关实测见第 12 节：隐式前缀缓存有效；显式标记返回 200，但没有测出额外命中，也没有 cache-creation 字段。默认因此保持 off，不把显式缓存说成已经打中。
 
-`thinking.clamp_budget` 默认 **true**。出站身体同时有 `thinking_budget` 和 `max_tokens` / `max_completion_tokens`，且预算不小于上限时，预算收到 `limit-1`（上限 ≤1 则删掉该字段）。不提高上限。Chat 透传只改这个字段。
+`thinking.clamp_budget` 默认 **true**。出站身体同时有 `thinking_budget` 和 `max_tokens` / `max_completion_tokens`，且预算不小于上限时，预算收到 `limit-1`（上限 ≤1 则删掉该字段）。不提高上限。Chat 透传只改这个字段。`cache.mode=off` 时这一步之后不再改字节。`auto` 才可能为了补 `cache_control` 重编码，并保持其余键的顺序。
 
 Chat 透传已经把角色、工具增量、图片和 `reasoning_content` 原样交给网关，除了上一句的预算钳制。转换层要达到同样的粒度，而不是在透传路径上再解析一遍。
 
@@ -290,6 +292,8 @@ admin key 的文件默认是 `$HOME/admin-key`，权限 0600。不存在且环�
 | `thinking.inject` | `false` | `QWEN_SUB_PROXY_THINKING_INJECT` | 无 | 是 |
 | `thinking.default_effort` | `medium` | `QWEN_SUB_PROXY_THINKING_EFFORT` | 无 | 是 |
 | `thinking.clamp_budget` | `true` | `QWEN_SUB_PROXY_CLAMP_THINKING_BUDGET` | `serve --clamp-thinking-budget` | 是 |
+| `cache.mode` | `off` | `QWEN_SUB_PROXY_CACHE_MODE` | `serve --cache-mode` | 是。`off` 或 `auto` |
+| `cache.ttl` | `5m` | `QWEN_SUB_PROXY_CACHE_TTL` | `serve --cache-ttl` | 是。`5m` 或 `1h`。`1h` 只写进模型 id 以 `qwen4` 开头的标记，其余模型省略 `ttl` |
 | `limits.apply_output_cap` | `false` | `QWEN_SUB_PROXY_APPLY_OUTPUT_CAP` | 无 | 是 |
 | `reload.poll_interval` | `2s` | `QWEN_SUB_PROXY_RELOAD_INTERVAL` | 无 | 是 |
 | `log.level` | `info` | `QWEN_SUB_PROXY_LOG_LEVEL` | 无 | 是 |
@@ -341,7 +345,8 @@ OAuth 的 base URL、client id、scope 做成配置，是为了测试假服务�
 | `internal/gateway/gateway.go` | `CheckRedirect` 拒绝、可配置超时；行为对测试可注入 |
 | `internal/tokenmgr/tokenmgr.go` | 文件锁；`ForceRefresh` 接受被拒 token，不一致则不旋转 |
 | `internal/proxy/server.go` | 注册新路由；admin 与 client 分认证 |
-| `internal/proxy/chat.go` | 透传不变；`normalize` 走 `internal/convert/chatnorm` |
+| `internal/proxy/chat.go` | 透传不变；`normalize` 走 `internal/convert/chatnorm`；`cache.mode=auto` 走 `internal/convert/cachectrl` |
+| `internal/convert/cachectrl` | `off` 原样返回。`auto` 在还没有内容标记时，按 DashScope CLI 补 ephemeral 标记 |
 | `internal/convert/responses/` | Responses ↔ Chat，含 SSE 写器 |
 | `internal/convert/messages/` | Messages ↔ Chat，含 SSE 写器 |
 | `internal/proxy/models.go` | OpenAI 列表形状、401 一次、403 不走旧缓存 |
@@ -359,27 +364,41 @@ OAuth 的 base URL、client id、scope 做成配置，是为了测试假服务�
 4. **Chat normalize。** 默认关闭。单测覆盖「已有 `enable_thinking` 不被覆盖」和「角色不被合并」。
 5. **Responses 转换。** 用录好的 Chat SSE 夹具生成第 5 节的事件序列。不访问网络。
 6. **Messages 转换。** 同样用夹具。
-7. **探针模式。** 仅在第 12 节有结论后把某个部署的 `upstream.responses` 或 `upstream.messages` 设为 `probe`。代码可以先落地，默认仍是 `convert`。
+7. **探针模式。** 第 12 节已经看到原生 `/responses` 是 403 `endpoint_not_available`，原生 `/messages` 是 404。默认仍是 `convert`。只有把某个部署设成 `probe` 时才会打那一次探针，并把这两种回答记成不支持。
 
 阶段 5 和 6 开始前先改 `AGENTS.md` 的边界说明。
 
 ## 12. 需要 live token 才能定的事
 
-没有订阅 token，下列项都不在 CI 里跑。拿到 token 后用一次性手动探针，请求量控制在每个项一到两次，避免碰周额度。记录状态码和字段名，不把 token、邮箱、`set-cookie` 写进仓库。
+这些项不进 CI。2026-11-29 用订阅 access token 直连 `https://api.qwen.ai/compatible-mode/v1` 看过一轮。下面先写已经看到的，再写仍未测的。继续控制请求量。不要把 token、邮箱、`set-cookie` 写进仓库。
 
-1. 三种 User-Agent 对 `POST https://auth.qwen.ai/api/oauth/token`（用故意无效的 refresh，预期 400 而不是 405 HTML）和 `GET https://api.qwen.ai/compatible-mode/v1/models`：`curl/8.x`、`qwen-sub-proxy/0.1.0 (linux; amd64)`、`QwenCode/0.0.0 (linux; amd64)`。确认诚实 UA 是否仍能过 WAF。
-2. `GET /models` 的完整 JSON。核对 id 列表、`context_window_tokens`、`input_modalities`，以及有没有未建模的 `max_output_tokens` 或思考字段。同时看是否 30x。
-3. 同一条短聊天，分别带：仅 `enable_thinking`+`thinking_budget`、仅 `reasoning_effort`、两者都带、两者都不带。看 200 还是 400，以及流里有没有 `reasoning_content`。这是 Core 与 dsh 的冲突点。
-4. `qwen4-max` 若在目录里：medium budget 131072、非思考 `max_tokens` 131073 是否 400、思考时 262144 是否接受。各一次。
-5. `developer` 角色、`max_completion_tokens`、身体 `metadata`、`cache_control` 各一次，记录接受或拒绝。默认实现在结果出来前不发送后三者。
-6. 一条带两枚并行 `tool_calls` 的请求，流式，确认增量按 index 分开、`finish_reason=tool_calls`。
-7. 一张小 PNG 的 `image_url` data URL，以及一段极短视频的 `video_url`。确认模态。视频若 400，Messages/Responses 转换就保持 400，不降级成文字。
-8. `POST /responses` 与 `POST /messages` 各一个最小身体。404、405、400 里的 HTML 或 JSON 决定探针的「不支持」判定。不要根据 CLI 源码直接当成 404。
-9. 401 身体的 `error.code` 是 `PROXY_TOKEN_MISSING` 还是 `PROXY_TOKEN_INVALID`，或两者都有。代理可以继续只看 HTTP 状态。
-10. Refresh 响应是否总是带新的 `refresh_token`，以及 `expires_in` 是否约 900。用一次接近过期的刷新即可，不要循环刷。
-11. `stream_options.include_usage` 是否让 usage 出现在 `data: [DONE]` 之前的最后一帧。
+### 2026-11-29 已经看到
 
-探针脚本放在 `scripts/` 之外的手动说明里即可，不做成会在 CI 或 `make smoke` 里自动打生产的目标。`make smoke` 仍要求人已经在本地起了代理。
+1. **隐式前缀缓存有效。** 同一条约 5.6k token 的 system 前缀发 3 次。`usage.prompt_tokens_details.cached_tokens`：flash 为 `0 → 5120 → 5120`，`qwen4-max` 为 `0 → 5632 → 5632`。两次命中都落在 512 的倍数上。这是这次的观察，不是文档里的常量。Model Studio 写的最低门槛仍是 1024。命中数包含在 `prompt_tokens` 里。
+2. **显式 `cache_control: {"type":"ephemeral"}`** 打在 system 和最后一条 user 内容分片上，返回 200。没有看到比隐式缓存更高的 `cached_tokens`，响应里也没有 `cache_creation_input_tokens`、`cache_write_tokens` 或 `cache_type`。这次前缀已经被隐式缓存打中，所以不能把「没有额外效果」写成显式缓存无效，也不能写成有效。`cache.mode` 因此默认 `off`。`auto` 是可选开关，订阅 CLI 本身不在订阅模式里注入。
+3. 网关接受 `developer` 角色、`max_completion_tokens`、身体里的 `metadata`、内容分片上的 `cache_control`，都是 200。代理仍然不主动发送 `metadata`。
+4. `stream_options.include_usage: true` 时，usage 帧紧挨在 `data: [DONE]` 前面。
+5. 请求里没有思考字段时，模型默认会想。关掉需要 `enable_thinking: false`。`thinking_budget` 等于 `max_tokens`（131072）返回 200。代理默认仍按网关报错文案的严格不等式把预算收到 `limit-1`。这次相等能过，不改变这个默认，因为报错文案仍然是 `must be greater than`。
+6. 原生 `POST /responses` 是 403，`permission_error`，`code` 为 `endpoint_not_available`。原生 `POST /messages` 是 404，身体 `{"detail":"Not Found"}`。探针把 400、404、405，以及 403 且 JSON `code`（顶层或 `error.code`）等于 `endpoint_not_available`，记成该模型不支持原生路由。其他 403 不记，下一次请求还会探。
+7. `GET /models` 不需要 Authorization 也能 200。代理自己的 `/v1/models` 仍要本地 Bearer，出站仍带订阅 token。
+8. 401 身体里的 code 有 `PROXY_TOKEN_INVALID` 和 `PROXY_TOKEN_MISSING`。代理继续只看 HTTP 401，不分支这两个 code。
+9. 一次 refresh 轮换了 `refresh_token`，`expires_in` 为 900。
+
+### 仍未测
+
+1. 三种 User-Agent 对 `POST https://auth.qwen.ai/api/oauth/token`（故意无效的 refresh，预期 400 而不是 405 HTML）和 `GET /models`：`curl/8.x`、`qwen-sub-proxy/<version> (linux; amd64)`、`QwenCode/0.0.0 (linux; amd64)`。诚实 UA 是否过 WAF 还没记。
+2. `GET /models` 的完整 JSON：id 列表、`context_window_tokens`、`input_modalities`，有没有未建模的输出上限或思考字段，以及会不会 30x。
+3. 同一条短聊天的思考矩阵里，还缺：只带 `reasoning_effort`、两者都带。流里有没有 `reasoning_content` 也还没按这组对照记下来。不带思考字段时默认会想，这一点已经看到。
+4. `qwen4-max` 非思考 `max_tokens` 131073 是否 400，思考时 262144 是否接受。
+5. 一条带两枚并行 `tool_calls` 的流式请求：增量是否按 index 分开，`finish_reason` 是否为 `tool_calls`。
+6. 一张小 PNG 的 `image_url` data URL，以及一段极短视频的 `video_url`。视频若 400，Messages/Responses 转换保持 400，不降级成文字。
+7. 显式缓存在前缀**尚未**被隐式命中时，会不会提高 `cached_tokens`，以及会不会关掉隐式缓存。Model Studio 写两者互斥。这次实验被隐式命中干扰了，没有隔离。
+8. `qwen4` 的 `cache_control.ttl` 为 `1h` 时，订阅网关是接受还是忽略。`auto` 会按 CLI 发出这个字段，但没有 live 结果。
+9. 顶层 `cached_tokens`、`prompt_tokens_details.cache_write_tokens`、`cache_type` 会不会出现。这次只看到 `prompt_tokens_details.cached_tokens`。转换层仍接受这些别名，以免以后出现时丢掉。
+10. `prompt_cache_key` 或请求头 `X-DashScope-CacheControl` 是 400 还是被忽略。代理两种都不发。
+11. 超过 4 个 `cache_control` 是 400，还是网关只认最后 4 个。文档说只认最后 4 个。Messages/Responses 转换会裁到最后 4 个。Chat 透传原样转发客户端标记。
+
+探针不要做成 CI 或 `make smoke` 里自动打生产的目标。`make smoke` 仍要求人已经在本地起了代理。
 
 ## 13. 测试计划
 
@@ -423,4 +442,4 @@ OAuth 的 base URL、client id、scope 做成配置，是为了测试假服务�
 - 不默认读取或写回 CLI 的 `subscription_credentials.json`。
 - 不在 402、429、5xx 上重试推理，不为登录以外的 OAuth 做激进重试。
 - 不加账号池、补全缓存、网页、systemd 单元或第三方 Go 依赖。
-- 不在探针完成前根据 dsh 的注释改思考字段或缓存标记。
+- 不按 dsh 的注释改默认思考字段，也不默认注入 `cache_control`。`cache.mode=auto` 是显式开关；显式标记在订阅网关上的额外命中还没证实。不发送 `X-DashScope-*`、`metadata` 或 `prompt_cache_key`。

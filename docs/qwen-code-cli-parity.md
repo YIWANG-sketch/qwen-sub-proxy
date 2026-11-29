@@ -212,7 +212,7 @@ CLI 用 [`tokenLimits.ts`](https://github.com/QwenLM/qwen-code/blob/0fbc9574e311
 | `prompt_cache_key` | 不发送 | 只在 `isOfficialOpenAIEndpoint` 时加 `qwen-code:<sessionId>` |
 | 身体里的 session id | 不发送 | 没有对应字段 |
 
-dsh 的 `index.js`（约路由注册处的注释，日期写的是 2026-11-18）声称：网关忽略 `enable_thinking`、认 `reasoning_effort`；Anthropic 式 `cache_control` 能打中隐式前缀缓存；`developer` 角色和 `max_completion_tokens` 被接受。这和 Core 测试钉死的 `enable_thinking` + `thinking_budget`、以及「删除 `reasoning_effort`」直接冲突。实现以 Core 源码和它的测试为准，把 dsh 的说法留在 live 清单里核实，不按 dsh 改默认身体。
+dsh 的 `index.js`（约路由注册处的注释，日期写的是 2026-11-18）声称：网关忽略 `enable_thinking`、认 `reasoning_effort`；Anthropic 式 `cache_control` 能打中隐式前缀缓存；`developer` 角色和 `max_completion_tokens` 被接受。思考字段仍以 Core 为准：2026-11-29 直连订阅网关时，不带思考参数模型默认会想，关掉要 `enable_thinking: false`。`developer`、`max_completion_tokens` 和内容分片上的 `cache_control` 确实返回 200。显式标记没有测出额外缓存命中。细节在第 11 节。默认身体仍不注入 `cache_control`。
 
 Harness 的 Chat 工厂（[`chatCompletionsStreamReqFactory.ts`](https://github.com/QwenLM/qwen-code/blob/0fbc9574e311da433fa92bf347e71557f19e44bd/packages/harness/core/src/provider/transport/impl/chat-completions-factory/request/chatCompletionsStreamReqFactory.ts)）会同时写 `reasoning_effort` 和 `enable_thinking`，也会投影 `cache_control: { type: ephemeral }`。但 `qwenSubscriptionModel()` 把 `capabilities.reasoning.supported` 设成 `false`，`applyThinking` 因此对订阅模型直接返回，**不写**思考字段。Harness 目前也不能代表出货 CLI。
 
@@ -345,7 +345,7 @@ OpenAI SDK 客户端仍是 `maxRetries: config.maxRetries ?? 3`（`DEFAULT_MAX_R
 
 [`index.js`](https://github.com/zznobzz/dsh-qwen-sub-oauth/blob/384f64760096e422ad70609a05888d4c92ab8a8d/index.js) 与 README 用的是同一套 device / token / userinfo URL、client id 和 scope，授权页也是 `/authorize?user_code&client=cli&entry=qwen_code&paywallScene=cli`。轮询处理 `authorization_pending`、`slow_down`（+5 秒）、`expired_token`、`access_denied`，429/5xx 把间隔加倍到最多 30 秒。Refresh 提前量是 10 分钟，并且从 JWT `exp` 算过期，不读 OAuth 的 `expires_in`。凭证进 DSH credential store，不写 `subscription_credentials.json`，也没有 CLI 那把锁。
 
-和他冲突、因此**不**当成默认实现的说法：`User-Agent` 必须长得像 `QwenCode/…`；网关忽略 `enable_thinking` 而认 `reasoning_effort`；应默认发送 Anthropic `cache_control`。这些和 Core 测试相反，只进 live 清单。
+和他冲突、因此**不**当成默认实现的说法：`User-Agent` 必须长得像 `QwenCode/…`；网关忽略 `enable_thinking` 而认 `reasoning_effort`；应默认发送 Anthropic `cache_control`。前两条仍和 Core 以及 2026-11-29 的默认思考行为相反。第三条的标记本身会被订阅网关接受，但没有测出额外命中，所以默认仍然不发。见第 11 节。
 
 ## 10. 缺口表
 
@@ -371,7 +371,7 @@ OpenAI SDK 客户端仍是 `maxRetries: config.maxRetries ?? 3`（`DEFAULT_MAX_R
 | 登出顺序 | 先删本地再 revoke | 先 revoke 再删 | 差异。远程失败时两边最终都删本地 |
 | User-Agent | `QwenCode/<version> (platform; arch)` | `qwen-sub-proxy/<version> (GOOS; GOARCH)` | 有意不同。见第 4 节 |
 | `X-DashScope-*`、出站 `x-request-id`、`session_id`、`metadata`、`prompt_cache_key` | 订阅推理不发送 | 不发送 | 对齐。不要为了「看起来完整」加上 |
-| `cache_control` | 订阅 provider 不发送 | 透传客户端自己带的 | 默认不要注入。dsh 的缓存说法待验证 |
+| `cache_control` | 订阅 provider 不发送 | 默认 `cache.mode=off`，透传客户端标记；`auto` 可选，按 DashScope CLI 补标记 | 隐式前缀缓存已在订阅网关打中。显式标记 200，额外命中未证实。见第 11 节 |
 | `enable_thinking` / `thinking_budget` | 按表注入 | 只有客户端自己写了才透传 | 缺口。默认透传不能突然改身体 |
 | `stream_options.include_usage` | 流式总是带 | 透传 | 缺口，同上 |
 | `max_tokens` 钳制 | 按模型表，`qwen4-max` 非思考 131072 | 透传；`limits.apply_output_cap` 默认关 | 自动上限仍默认不注入 |
@@ -383,3 +383,61 @@ OpenAI SDK 客户端仍是 `maxRetries: config.maxRetries ?? 3`（`DEFAULT_MAX_R
 | 监听与本地密钥 | 不适用 | `127.0.0.1:8791`，Bearer 本地密钥，`/health` 不回 token | 保持 |
 
 现有透传已经做到、转换层必须继续保证的事：不把 `system` / `developer` / `user` / `assistant` / `tool` 收成一种角色；并行 `tool_calls` 和参数增量按 index 分开；`reasoning_content` 与正文分开；图片不换成文字占位，除非目标协议没有对应模态并且调用方明确要求降级。
+
+## 11. 上下文缓存
+
+订阅网关只有 Chat Completions。能稳定打中的是隐式前缀缓存，靠的是请求字节前缀不变，不是多打一个标记。
+
+### Model Studio 文档
+
+依据是阿里云模型服务的上下文缓存说明（查阅时页面更新于 2026-11-24）：
+
+- 中文：<https://help.aliyun.com/zh/model-studio/context-cache>
+- 英文：<https://www.alibabacloud.com/help/en/model-studio/context-cache>
+
+文档里的两部分：
+
+- **隐式缓存**自动发生，不能关掉。一般从 1024 token 起才可能命中（GLM 为 512）。不保证每次命中。命中价通常约为输入价的 20%，`qwen4-max` 等型号另有价格。TTL 不确定。OpenAI 兼容用法里，`usage.prompt_tokens_details.cached_tokens` 是 `prompt_tokens` 的一部分。
+- **显式缓存**在内容分片上放 `cache_control: {"type":"ephemeral"}`，`content` 必须是数组。文档写它和隐式缓存互斥。最低约 1024 token，TTL 5 分钟，命中后续期。最多 4 个标记，多出来只认最后 4 个，并向后回看约 20 个内容块。创建价约为输入的 125%，命中约为 10%，`qwen4-max` 另计。工具定义算在 system 前缀里，打在工具上的标记会被忽略，工具顺序和 JSON 字段顺序要稳定。OpenAI 兼容示例走 `compatible-mode/v1`，用量字段是 `prompt_tokens_details.cache_creation_input_tokens` 和 `cached_tokens`。支持列表里有 `qwen4-max`、`qwen3.8-max`、`qwen3.8-flash`、`qwen3-coder-flash` 等。这是 Model Studio 的名单，不能直接当成 `api.qwen.ai` 订阅网关的承诺。
+
+`cache_control.ttl: "1h"` 是 Qwen Code / DashScope 对 qwen4 的扩展。公开的 context-cache 页只写 ephemeral 的 5 分钟，并链到一节 Qwen4 说明；抓取到的正文里没有独立的「Explicit cache (Qwen4)」小节。Responses 的会话缓存是另一个机制，请求头是 `x-dashscope-session-cache`。订阅路径不发任何 `X-DashScope-*`。
+
+### Qwen Code 怎么做
+
+钉死的提交 `0fbc9574e311da433fa92bf347e71557f19e44bd`（2026-11-29）和当时默认分支 `00da4b734f0e7136b33d9b0c9ca41a48fe261eb6` 上，下面三个文件的 blob 相同：
+
+| 文件 | blob |
+|---|---|
+| `packages/core/src/core/openaiContentGenerator/provider/dashscope.ts` | `4ab7ae39ebcfabe860d24f11e17b9ee56ea2521c` |
+| `packages/core/src/qwen/subscription-content-generator.ts` | `36d18e7772656fca48272d559788c6cc1b0e63b7` |
+| `packages/core/src/core/openaiContentGenerator/provider/default.ts` | `21a5a94466d72c7b1ea4e74105b56fcdce7ad756` |
+
+DashScope provider 在 `enableCacheControl !== false` 时注入标记，默认开。非流式只标第一条 system。流式再标最后一条稳定消息。标记是 `{type: ephemeral}`；模型 id 以 `qwen4` 开头且 `cacheRetention === '1h'` 时加上 `ttl: '1h'`。字符串内容会先变成只有一个 text 分片的数组，标记打在最后一个分片上。它不给 tools 打标记。它还会注入 `metadata`（sessionId、promptId、channel），并发送 `X-DashScope-CacheControl: enable`。这两样订阅路径都没有。
+
+订阅 content generator 和默认 provider 不写 `cache_control`。设计说明 [2026-11-16 qwen4-max integration](https://github.com/QwenLM/qwen-code/blob/00da4b734f0e7136b33d9b0c9ca41a48fe261eb6/docs/design/2026-11-16-qwen4-max-integration.md) 也写了：订阅 provider 不注入 `cache_control`，`cacheRetention` 只在 DashScope 上有意义。`prompt_cache_key` 只在官方 OpenAI 端点加上 `qwen-code:<sessionId>`，订阅请求不带。
+
+Qwen Code 读用量时优先 `usage.prompt_tokens_details.cached_tokens`，否则看顶层 `usage.cached_tokens`。它认的创建字段是 `prompt_tokens_details.cache_write_tokens`（注释说这是 OpenAI Chat 在较新 SDK 里的名字）。Model Studio 的 OpenAI 兼容示例用的是 `cache_creation_input_tokens`。context-cache 页没有 `cache_type`。
+
+### 2026-11-29 订阅网关
+
+直连 `https://api.qwen.ai/compatible-mode/v1`，用订阅 access token，不经过本代理：
+
+- 隐式前缀缓存有效。同一条约 5.6k token 的 system 前缀发 3 次，`usage.prompt_tokens_details.cached_tokens` 为 flash `0 → 5120 → 5120`，`qwen4-max` `0 → 5632 → 5632`。观察上是 512 token 一档。
+- 显式 `cache_control` 打在 system 和最后一条 user 内容分片上，返回 200。没有更高的 `cached_tokens`，也没有 cache-creation 类字段。前缀当时已经被隐式缓存打中，所以这组数不能用来宣称显式标记有额外命中，也不能用来宣称它无效。
+- `developer`、`max_completion_tokens`、身体 `metadata`、内容分片 `cache_control` 都被接受。
+- `include_usage: true` 时，usage 帧在 `data: [DONE]` 正前方。
+
+因此本代理默认 `cache.mode=off`，和订阅 CLI 一样不注入。`auto` 留给想对齐 DashScope provider 的人，不承诺它能提高命中。Model Studio 写显式和隐式互斥；若订阅网关也这样，打开 `auto` 反而可能让已经证实的隐式缓存失效。这一点没有隔离实验。
+
+### 本代理怎么处理
+
+`cache.mode`：`off`（默认）或 `auto`。`cache.ttl`：`5m`（默认）或 `1h`。文件、环境变量 `QWEN_SUB_PROXY_CACHE_MODE` / `QWEN_SUB_PROXY_CACHE_TTL`、`serve --cache-mode` / `--cache-ttl`，热更新。标志优先。
+
+- `off`：Chat 透传保持字节。客户端自己的 `cache_control` 原样转发。`thinking.clamp_budget` 仍然只改预算那个数字。不重排工具 schema 的键。
+- `auto`：身体里还没有任何消息内容标记时，才按 DashScope CLI 补 `{type: ephemeral}`。非流式只标第一条 system。流式再标最后一条。`ttl: "1h"` 只在 `cache.ttl=1h` 且模型 id 以 `qwen4` 开头时写入。已经有标记就整段原样返回，不再加，也不重编码。不发 `X-DashScope-CacheControl`，不注入 `metadata` 或 `prompt_cache_key`。
+- Chat `normalize` 在没有要补的字段、预算也没被钳时，返回原字节。要改时按原键序改，不按字母排序。
+- Messages：Anthropic `cache_control` 映到 Chat 内容分片。只接受 `type: ephemeral`。`ttl: 1h` 只留给 `qwen4` 前缀，`5m` 和其他 ttl 省略。每条 system 块仍是独立消息。有标记的消息不折成字符串。工具上的标记 Qwen 会忽略，所以最后一个工具标记挪到第一条还没有标记的 system 上；没有 system 就丢掉，不发明一条 system。超过 4 个时只留最后 4 个。Chat 透传不裁。
+- Responses：内容分片上的 `cache_control` 同样保留。`prompt_cache_key` 和 `metadata` 丢掉。不发明 Responses 的 cache-creation 字段。
+- 用量：`prompt_tokens_details.cached_tokens` 优先，否则顶层 `cached_tokens`。有这个键才转发，包括 0；没有就不写 0。创建量优先 `cache_creation_input_tokens`，否则 `cache_write_tokens`，只出现在 Anthropic 的 `cache_creation_input_tokens`。读命中分别变成 Responses 的 `input_tokens_details.cached_tokens` 和 Anthropic 的 `cache_read_input_tokens`。流式 usage 在最后，所以 Anthropic 的 cache 数写在 `message_delta`，不写进还不知道用量的 `message_start`。Chat 透传不重编码 usage，网关的 `cached_tokens` 原样回去。
+
+还没在订阅网关上证实的，见实现计划第 12 节：显式标记的额外命中、它和隐式缓存是否互斥、`ttl: 1h`、创建量字段、超过 4 个标记时网关的行为。
