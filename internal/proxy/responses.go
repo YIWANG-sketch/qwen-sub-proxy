@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"qwen-sub-proxy/internal/convert/cachectrl"
 	"qwen-sub-proxy/internal/convert/responses"
 )
 
@@ -80,6 +81,7 @@ func (s *Server) handleTranslated(w http.ResponseWriter, r *http.Request, route 
 		}
 		chatBody, model, stream = prepared.Body, prepared.Model, prepared.Stream
 	}
+	chatBody = cachectrl.Apply(chatBody, cachectrl.Options{Mode: cur.CacheMode, TTL: cur.CacheTTL})
 
 	resp, err := s.doUpstream(ctx, http.MethodPost, "/chat/completions", chatBody)
 	if err != nil {

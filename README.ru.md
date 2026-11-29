@@ -188,6 +188,8 @@ Qwen возвращает reasoning в **нестандартном поле**: 
 | `upstream.responses` / `messages` | `convert` | `QWEN_SUB_PROXY_RESPONSES_MODE`, `QWEN_SUB_PROXY_MESSAGES_MODE` |
 | `thinking.inject` | `false` | `QWEN_SUB_PROXY_THINKING_INJECT` |
 | `thinking.clamp_budget` | `true` | `QWEN_SUB_PROXY_CLAMP_THINKING_BUDGET`（флаг `serve --clamp-thinking-budget`） |
+| `cache.mode` | `off` | `QWEN_SUB_PROXY_CACHE_MODE`（флаг `serve --cache-mode`） |
+| `cache.ttl` | `5m` | `QWEN_SUB_PROXY_CACHE_TTL`（флаг `serve --cache-ttl`） |
 | `limits.apply_output_cap` | `false` | `QWEN_SUB_PROXY_APPLY_OUTPUT_CAP` |
 | `gateway.follow_redirects` | `false` | `QWEN_SUB_PROXY_FOLLOW_REDIRECTS` |
 | `oauth.refresh_leeway` | `60s` | `QWEN_SUB_PROXY_REFRESH_LEEWAY` |

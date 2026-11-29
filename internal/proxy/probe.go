@@ -43,8 +43,10 @@ func peekModel(body []byte) string {
 
 // useNative reports whether this request should be forwarded to the gateway
 // in the caller's protocol. The default is conversion. Probe mode remembers
-// a 2xx as native and a 400, 404 or 405 as conversion. 402 and 429 are not
-// remembered and fall back to conversion for this request.
+// a 2xx as native and a 400, 404 or 405 as conversion. A 403 whose JSON code
+// is endpoint_not_available is the same kind of definitive miss: the
+// subscription gateway answers that for /responses. Other 403s, 402 and 429
+// are not remembered and fall back to conversion for this request.
 func (s *Server) useNative(ctx context.Context, route, model string) bool {
 	mode := s.settings().ResponsesMode
 	if route == "messages" {
@@ -78,13 +80,34 @@ func (s *Server) probeOnce(ctx context.Context, route, model string) (bool, bool
 		return false, false
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated:
 		return true, true
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
 		return false, true
+	case http.StatusForbidden:
+		if endpointUnavailable(raw) {
+			return false, true
+		}
+		return false, false
 	default:
 		return false, false
 	}
+}
+
+// endpointUnavailable reports a permission error that means the route is not
+// offered on this gateway. Quota and other 403s use a different code and
+// must not be cached as "this model has no native endpoint".
+func endpointUnavailable(body []byte) bool {
+	var doc struct {
+		Code  string `json:"code"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return false
+	}
+	return doc.Code == "endpoint_not_available" || doc.Error.Code == "endpoint_not_available"
 }

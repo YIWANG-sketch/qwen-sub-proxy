@@ -195,6 +195,8 @@ Hot reload watches the file's mtime and size (`reload.poll_interval`, default `2
 | `thinking.inject` | `false` | `QWEN_SUB_PROXY_THINKING_INJECT` | |
 | `thinking.default_effort` | `medium` | `QWEN_SUB_PROXY_THINKING_EFFORT` | |
 | `thinking.clamp_budget` | `true` | `QWEN_SUB_PROXY_CLAMP_THINKING_BUDGET` | `serve --clamp-thinking-budget` |
+| `cache.mode` | `off` | `QWEN_SUB_PROXY_CACHE_MODE` | `serve --cache-mode` |
+| `cache.ttl` | `5m` | `QWEN_SUB_PROXY_CACHE_TTL` | `serve --cache-ttl` |
 | `limits.apply_output_cap` | `false` | `QWEN_SUB_PROXY_APPLY_OUTPUT_CAP` | |
 | `gateway.follow_redirects` | `false` | `QWEN_SUB_PROXY_FOLLOW_REDIRECTS` | |
 | `oauth.refresh_leeway` | `60s` | `QWEN_SUB_PROXY_REFRESH_LEEWAY` | |

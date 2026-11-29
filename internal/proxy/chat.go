@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"qwen-sub-proxy/internal/convert"
+	"qwen-sub-proxy/internal/convert/cachectrl"
 	"qwen-sub-proxy/internal/convert/chatnorm"
 )
 
@@ -52,6 +53,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	} else if cur.ClampThinkingBudget {
 		body = convert.ClampThinkingBudgetJSON(body)
 	}
+	body = cachectrl.Apply(body, cachectrl.Options{Mode: cur.CacheMode, TTL: cur.CacheTTL})
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()

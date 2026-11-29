@@ -40,6 +40,8 @@ const (
 	EnvThinkingInject  = "QWEN_SUB_PROXY_THINKING_INJECT"
 	EnvThinkingEffort  = "QWEN_SUB_PROXY_THINKING_EFFORT"
 	EnvClampThinking   = "QWEN_SUB_PROXY_CLAMP_THINKING_BUDGET"
+	EnvCacheMode       = "QWEN_SUB_PROXY_CACHE_MODE"
+	EnvCacheTTL        = "QWEN_SUB_PROXY_CACHE_TTL"
 	EnvApplyOutputCap  = "QWEN_SUB_PROXY_APPLY_OUTPUT_CAP"
 	EnvReloadInterval  = "QWEN_SUB_PROXY_RELOAD_INTERVAL"
 	EnvLogLevel        = "QWEN_SUB_PROXY_LOG_LEVEL"
@@ -85,6 +87,13 @@ type Settings struct {
 	ThinkingEffort      string
 	ClampThinkingBudget bool
 	ApplyOutputCap      bool
+
+	// CacheMode is "off" or "auto". Off leaves chat bytes alone so the
+	// gateway's implicit prefix cache can hit. Auto stamps explicit
+	// cache_control the way the Qwen Code DashScope provider does.
+	CacheMode string
+	// CacheTTL is "5m" or "1h". The 1h tier is written only for qwen4 models.
+	CacheTTL string
 
 	ReloadPollInterval time.Duration
 	LogLevel           string
@@ -142,6 +151,10 @@ type PublicView struct {
 		DefaultEffort string `json:"default_effort"`
 		ClampBudget   bool   `json:"clamp_budget"`
 	} `json:"thinking"`
+	Cache struct {
+		Mode string `json:"mode"`
+		TTL  string `json:"ttl"`
+	} `json:"cache"`
 	Limits struct {
 		ApplyOutputCap bool `json:"apply_output_cap"`
 	} `json:"limits"`
@@ -189,6 +202,8 @@ func (s Settings) Redacted(restartRequired []string) PublicView {
 	view.Thinking.Inject = s.ThinkingInject
 	view.Thinking.DefaultEffort = s.ThinkingEffort
 	view.Thinking.ClampBudget = s.ClampThinkingBudget
+	view.Cache.Mode = s.CacheMode
+	view.Cache.TTL = s.CacheTTL
 	view.Limits.ApplyOutputCap = s.ApplyOutputCap
 	view.Reload.PollInterval = s.ReloadPollInterval.String()
 	view.Log.Level = s.LogLevel
@@ -220,6 +235,8 @@ func builtinDefaults() Settings {
 		ThinkingEffort:      "medium",
 		ClampThinkingBudget: true,
 		ApplyOutputCap:      false,
+		CacheMode:           "off",
+		CacheTTL:            "5m",
 		ReloadPollInterval:  2 * time.Second,
 		LogLevel:            "info",
 	}
@@ -406,6 +423,14 @@ func applyFile(s *Settings, doc *fileDoc) error {
 			s.ClampThinkingBudget = *doc.Thinking.ClampBudget
 		}
 	}
+	if doc.Cache != nil {
+		if err := assignString(&s.CacheMode, doc.Cache.Mode); err != nil {
+			return err
+		}
+		if err := assignString(&s.CacheTTL, doc.Cache.TTL); err != nil {
+			return err
+		}
+	}
 	if doc.Limits != nil && doc.Limits.ApplyOutputCap != nil {
 		s.ApplyOutputCap = *doc.Limits.ApplyOutputCap
 	}
@@ -511,6 +536,12 @@ func applyEnv(s *Settings, env map[string]string) error {
 			return fmt.Errorf("thinking clamp budget: %w", err)
 		}
 	}
+	if err = assignEnvString(&s.CacheMode, env, EnvCacheMode); err != nil {
+		return err
+	}
+	if err = assignEnvString(&s.CacheTTL, env, EnvCacheTTL); err != nil {
+		return err
+	}
 	if v := strings.TrimSpace(env[EnvApplyOutputCap]); v != "" {
 		s.ApplyOutputCap, err = parseBool(v)
 		if err != nil {
@@ -546,6 +577,12 @@ func applyFlags(s *Settings, flags map[string]string) error {
 			return fmt.Errorf("thinking.clamp_budget: %w", err)
 		}
 		s.ClampThinkingBudget = parsed
+	}
+	if v := strings.TrimSpace(flags["cache-mode"]); v != "" {
+		s.CacheMode = v
+	}
+	if v := strings.TrimSpace(flags["cache-ttl"]); v != "" {
+		s.CacheTTL = v
 	}
 	return nil
 }
@@ -626,6 +663,16 @@ func validate(s *Settings) error {
 	case "none", "low", "medium", "high", "xhigh", "max":
 	default:
 		return fmt.Errorf("thinking.default_effort must be none, low, medium, high, xhigh or max")
+	}
+	switch s.CacheMode {
+	case "off", "auto":
+	default:
+		return fmt.Errorf("cache.mode must be off or auto")
+	}
+	switch s.CacheTTL {
+	case "5m", "1h":
+	default:
+		return fmt.Errorf("cache.ttl must be 5m or 1h")
 	}
 	switch s.LogLevel {
 	case "debug", "info", "warn", "error":
@@ -746,6 +793,8 @@ func changedFields(prev, next Settings) []string {
 	add("thinking.inject", prev.ThinkingInject != next.ThinkingInject)
 	add("thinking.default_effort", prev.ThinkingEffort != next.ThinkingEffort)
 	add("thinking.clamp_budget", prev.ClampThinkingBudget != next.ClampThinkingBudget)
+	add("cache.mode", prev.CacheMode != next.CacheMode)
+	add("cache.ttl", prev.CacheTTL != next.CacheTTL)
 	add("limits.apply_output_cap", prev.ApplyOutputCap != next.ApplyOutputCap)
 	add("reload.poll_interval", prev.ReloadPollInterval != next.ReloadPollInterval)
 	add("log.level", prev.LogLevel != next.LogLevel)

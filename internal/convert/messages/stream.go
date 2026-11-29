@@ -302,8 +302,11 @@ func (s *msgStream) finish() error {
 		if s.inputSeen {
 			usage["input_tokens"] = s.usage.PromptTokens
 		}
-		if s.usage.PromptTokensDetails != nil {
-			usage["cache_read_input_tokens"] = s.usage.PromptTokensDetails.CachedTokens
+		if n, ok := s.usage.CacheRead(); ok {
+			usage["cache_read_input_tokens"] = n
+		}
+		if n, ok := s.usage.CacheCreation(); ok {
+			usage["cache_creation_input_tokens"] = n
 		}
 	}
 	if err := convert.WriteEvent(s.w, "message_delta", map[string]any{

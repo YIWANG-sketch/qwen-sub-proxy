@@ -404,3 +404,44 @@ func TestRoutesClampQwen4HighBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestChatCacheMode(t *testing.T) {
+	tokens := &fakeTokens{token: "upstream-token"}
+	start := func(t *testing.T, current func() config.Settings) (*httptest.Server, *struct{ body string }) {
+		t.Helper()
+		got := &struct{ body string }{}
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			got.body = string(raw)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"c","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
+		}))
+		t.Cleanup(gw.Close)
+		client := gateway.NewClient("qwen-sub-proxy/test")
+		client.BaseURL = gw.URL
+		opts := Options{ClientKey: testKey, Tokens: tokens, Gateway: client}
+		if current != nil {
+			opts.Current = current
+		}
+		proxyServer := httptest.NewServer(New(opts).Handler())
+		t.Cleanup(proxyServer.Close)
+		return proxyServer, got
+	}
+	const marked = `{"messages":[{"role":"user","content":[{"type":"text","text":"a<b","cache_control":{"type":"ephemeral"}}]}],"model":"qwen3.8-max"}`
+	server, got := start(t, nil)
+	resp := doRequest(t, http.MethodPost, server.URL+"/v1/chat/completions", testKey, marked)
+	resp.Body.Close()
+	if got.body != marked {
+		t.Fatalf("passthrough changed bytes:\n%s", got.body)
+	}
+
+	auto, got := start(t, func() config.Settings {
+		return config.Settings{ChatMode: "passthrough", CacheMode: "auto", CacheTTL: "1h", ClampThinkingBudget: true, MaxBodyBytes: 1 << 20}
+	})
+	const original = `{"tools":[{"type":"function","function":{"parameters":{"z":1,"a":2},"name":"t"}}],"model":"qwen4-max","stream":true,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`
+	resp = doRequest(t, http.MethodPost, auto.URL+"/v1/chat/completions", testKey, original)
+	resp.Body.Close()
+	if strings.Count(got.body, `"cache_control"`) != 2 || !strings.Contains(got.body, `"ttl":"1h"`) || !strings.Contains(got.body, `"z":1,"a":2`) {
+		t.Fatalf("auto body = %s", got.body)
+	}
+}

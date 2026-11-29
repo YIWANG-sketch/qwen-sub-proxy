@@ -42,7 +42,7 @@ OpenAI-совместимый базовый URL: `https://api.qwen.ai/compatibl
 Локальные маршруты сверх Chat:
 
 - `POST /v1/chat/completions` по умолчанию пересылает тело байт-в-байт. `upstream.chat=normalize` только дополняет отсутствующие поля.
-- `POST /v1/responses` и `POST /v1/messages` по умолчанию собираются в Chat Completions и собираются обратно. `probe` один раз на процесс и модель проверяет нативный путь шлюза.
+- `POST /v1/responses` и `POST /v1/messages` по умолчанию собираются в Chat Completions и собираются обратно. `probe` один раз на процесс и модель проверяет нативный путь шлюза. 2xx запоминается как нативный путь. 400, 404, 405 и 403 с JSON `code` `endpoint_not_available` (верхний уровень или `error.code`) запоминаются как неподдерживаемый маршрут. Другие 403 не запоминаются.
 - `GET /admin/v1/config`, `PUT /admin/v1/config`, `POST /admin/v1/reload` выключены, пока нет отдельного admin key. Ответы маскируют секреты.
 
 ## Квоты

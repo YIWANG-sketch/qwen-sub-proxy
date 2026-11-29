@@ -200,6 +200,8 @@ func (s *Server) settings() config.Settings {
 		ChatMode:            "passthrough",
 		ResponsesMode:       "convert",
 		MessagesMode:        "convert",
+		CacheMode:           "off",
+		CacheTTL:            "5m",
 		ClampThinkingBudget: true,
 		LogLevel:            "info",
 	}

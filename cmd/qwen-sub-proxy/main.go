@@ -78,6 +78,7 @@ Usage:
                        [--credentials FILE] [--client-key-file FILE]
                        [--admin-key-file FILE]
                        [--clamp-thinking-budget true|false]
+                       [--cache-mode off|auto] [--cache-ttl 5m|1h]
   qwen-sub-proxy login [--no-browser] [--home DIR] [--config FILE] [--credentials FILE]
   qwen-sub-proxy status [--home DIR] [--config FILE] [--credentials FILE]
   qwen-sub-proxy models [--home DIR] [--config FILE] [--credentials FILE]
@@ -201,6 +202,8 @@ func runServe(args []string) error {
 	fs.String("client-key-file", "", "file containing the local client key")
 	fs.String("admin-key-file", "", "file containing the admin key")
 	fs.String("clamp-thinking-budget", "", "true or false; keep thinking_budget below the max token limit")
+	fs.String("cache-mode", "", "off or auto; auto stamps explicit cache_control")
+	fs.String("cache-ttl", "", "5m or 1h; 1h is written only for qwen4 models")
 	pathFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
