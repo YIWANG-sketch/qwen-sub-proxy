@@ -1,12 +1,14 @@
 # 实现计划：三路推理与可热更新配置
 
-中文摘要：在确认本计划之前不写转换代码。聊天接口继续默认字节透传，这样现有的 `127.0.0.1:8791` 和 `/opt/qwen-sub-proxy/config/client-key` 不用迁移。Responses 与 Anthropic Messages 在代理里转换成 Chat Completions；有 token 之后可以探测网关是否原生支持，探测失败就用转换。配置用「标志 > 环境变量 > 文件 > 默认」，标准库即可热更新文件和本机管理接口。出站 User-Agent 维持 `qwen-sub-proxy/…`，推理仍然只在 401 上刷新一次，402/429/5xx 不重试。
+**状态：已实现。** 下面各节是当时确认、现在已经写进代码的设计。第 12 节仍是上线前要用真实 token 手工核对的清单，不进入 CI，也不进 `make smoke`。
+
+中文摘要：聊天接口默认字节透传，现有的 `127.0.0.1:8791` 和 `/opt/qwen-sub-proxy/config/client-key` 不用迁移。Responses 与 Anthropic Messages 在代理里转换成 Chat Completions；有 token 之后可以把 `upstream.responses` 或 `upstream.messages` 设为 `probe`，探测失败就用转换。配置用「标志 > 环境变量 > 文件 > 默认」，标准库热更新文件，本机管理接口默认关闭。出站 User-Agent 维持 `qwen-sub-proxy/…`，推理只在 401 上刷新一次，402/429/5xx 不重试。网关客户端默认不再跟随重定向。
 
 对照依据是 [qwen-code-cli-parity.md](qwen-code-cli-parity.md)。官方订阅客户端只调用 `POST /chat/completions`。`/v1/responses` 和 `/v1/messages` 是否被 `api.qwen.ai` 接受，现在无法验证。
 
 ## 1. 确认后再做的事
 
-本文件是计划。合并它不改变二进制行为。
+本文件现在是已实现行为的设计记录。合并它会带上转换、配置和锁。
 
 仓库 `AGENTS.md` 把「tool-call 翻译」和「vision 转换」列在边界外，也禁止二进制里出现 `QwenCode`，并要求只使用 Go 标准库。本计划：
 

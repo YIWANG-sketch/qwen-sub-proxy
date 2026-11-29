@@ -30,3 +30,14 @@ func writeError(w http.ResponseWriter, status int, errType, code, message string
 		Code:    code,
 	}})
 }
+
+// writeAnthropicError emits an Anthropic-compatible error envelope.
+func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {
+	writeJSON(w, status, map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    errType,
+			"message": message,
+		},
+	})
+}

@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"errors"
 	"net/http"
 	"sync"
 	"time"
 
 	"qwen-sub-proxy/internal/gateway"
+	"qwen-sub-proxy/internal/tokenmgr"
 )
 
 // catalogCache stores the gateway model catalog for a limited time and keeps
@@ -41,6 +43,15 @@ func (c *catalogCache) stale() (*gateway.Catalog, time.Time) {
 	return c.catalog, c.fetchedAt
 }
 
+func (c *catalogCache) setTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.ttl = ttl
+	c.mu.Unlock()
+}
+
 // store replaces the cached catalog.
 func (c *catalogCache) store(catalog *gateway.Catalog) {
 	c.mu.Lock()
@@ -60,28 +71,98 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, "invalid_request_error", "method_not_allowed", "only GET is supported")
 		return
 	}
+	s.catalog.setTTL(s.modelTTL())
 
 	if catalog, ok := s.catalog.fresh(); ok {
-		writeJSON(w, http.StatusOK, catalog)
+		writeCatalog(w, catalog)
 		return
 	}
 
 	token, err := s.opts.Tokens.AccessToken(r.Context())
-	if err == nil {
-		var catalog *gateway.Catalog
-		catalog, err = s.opts.Gateway.Models(r.Context(), token)
-		if err == nil {
-			s.catalog.store(catalog)
-			writeJSON(w, http.StatusOK, catalog)
+	if err != nil {
+		if errors.Is(err, tokenmgr.ErrReauthentication) {
+			status = http.StatusUnauthorized
+			writeError(w, status, "authentication_error", "reauthentication_required", "run `qwen-sub-proxy login` again")
 			return
 		}
-	}
-
-	if catalog, _ := s.catalog.stale(); catalog != nil {
-		writeJSON(w, http.StatusOK, catalog)
+		status = http.StatusBadGateway
+		writeError(w, status, "upstream_error", "models_unavailable", "cannot fetch the model catalog")
 		return
 	}
-
+	s.syncRuntime()
+	catalog, err := s.opts.Gateway.Models(r.Context(), token)
+	if gatewayStatus(err) == http.StatusUnauthorized {
+		newToken, refreshErr := s.opts.Tokens.ForceRefresh(r.Context(), token)
+		if refreshErr != nil {
+			if errors.Is(refreshErr, tokenmgr.ErrReauthentication) {
+				status = http.StatusUnauthorized
+				writeError(w, status, "authentication_error", "reauthentication_required", "run `qwen-sub-proxy login` again")
+				return
+			}
+			status = http.StatusBadGateway
+			writeError(w, status, "upstream_error", "token_refresh_failed", "token refresh failed")
+			return
+		}
+		catalog, err = s.opts.Gateway.Models(r.Context(), newToken)
+	}
+	if err == nil {
+		s.catalog.store(catalog)
+		writeCatalog(w, catalog)
+		return
+	}
+	switch gatewayStatus(err) {
+	case http.StatusForbidden:
+		status = http.StatusForbidden
+		writeError(w, status, "permission_error", "upstream_forbidden", "model catalog was rejected")
+		return
+	case http.StatusUnauthorized:
+		status = http.StatusUnauthorized
+		writeError(w, status, "authentication_error", "upstream_unauthorized", "model catalog rejected the access token")
+		return
+	}
+	if stale, _ := s.catalog.stale(); stale != nil {
+		writeCatalog(w, stale)
+		return
+	}
 	status = http.StatusBadGateway
 	writeError(w, status, "upstream_error", "models_unavailable", "cannot fetch the model catalog")
+}
+
+func gatewayStatus(err error) int {
+	var status *gateway.StatusError
+	if errors.As(err, &status) {
+		return status.Status
+	}
+	return 0
+}
+
+func writeCatalog(w http.ResponseWriter, catalog *gateway.Catalog) {
+	type item struct {
+		ID                  string   `json:"id"`
+		Object              string   `json:"object"`
+		Created             int64    `json:"created"`
+		OwnedBy             string   `json:"owned_by"`
+		ContextWindowTokens int      `json:"context_window_tokens,omitempty"`
+		InputModalities     []string `json:"input_modalities,omitempty"`
+	}
+	payload := struct {
+		Object string `json:"object"`
+		Data   []item `json:"data"`
+	}{Object: "list"}
+	if catalog != nil {
+		for _, model := range catalog.Data {
+			payload.Data = append(payload.Data, item{
+				ID:                  model.ID,
+				Object:              "model",
+				Created:             model.Created,
+				OwnedBy:             "qwen-subscription",
+				ContextWindowTokens: model.ContextWindowTokens,
+				InputModalities:     model.InputModalities,
+			})
+		}
+	}
+	if payload.Data == nil {
+		payload.Data = []item{}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }

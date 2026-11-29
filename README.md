@@ -12,7 +12,7 @@ A chat.qwen.ai subscription (Qwen Plus / Pro) has **no API key**. The account is
 
 Official API keys for third-party clients are only issued by other products — Alibaba Cloud ModelStudio **Coding Plan** and QwenCloud **Token Plan** (`sk-sp-…` keys). If you already pay for chat.qwen.ai, there is no supported way to point another tool at it.
 
-`qwen-sub-proxy` closes that gap. It performs the OAuth device flow, keeps the access token alive on its own, and exposes a local OpenAI-compatible endpoint:
+`qwen-sub-proxy` closes that gap. It performs the OAuth device flow, keeps the access token alive on its own, and exposes a local endpoint: OpenAI Chat Completions (byte-for-byte by default), OpenAI Responses, and Anthropic Messages. The last two are converted to Chat Completions inside the proxy.
 
 ```
 ZCode ──HTTP/OpenAI──▶ 127.0.0.1:8791 ──HTTPS/OpenAI + Bearer──▶ api.qwen.ai
@@ -85,7 +85,7 @@ The service listens on loopback only, requires a per-installation bearer key, an
 |---|---|
 | Base URL | `http://127.0.0.1:8791/v1` |
 | API key | contents of `~/.config/qwen-sub-proxy/client-key` (`./qwen-sub-proxy status` prints it) |
-| Protocol | OpenAI Chat Completions |
+| Protocol | OpenAI Chat Completions. Responses clients use the same base URL and `POST /v1/responses`. Claude Code uses `POST /v1/messages` |
 
 ```bash
 curl http://127.0.0.1:8791/v1/chat/completions \
@@ -123,7 +123,7 @@ All of these have an "OpenAI Compatible" provider mode. Use the base URL and key
 <details>
 <summary>Claude Code</summary>
 
-Claude Code speaks the Anthropic protocol; this proxy speaks the OpenAI one. Use a bridge in front of it, or skip this proxy and use the official Alibaba Coding Plan endpoint instead, which exposes an Anthropic-compatible route (`https://coding.dashscope.aliyuncs.com/apps/anthropic`).
+Point Claude Code at `http://127.0.0.1:8791` and send the local client key as `x-api-key` or `Authorization: Bearer`. The proxy accepts `POST /v1/messages` and converts it to the subscription Chat Completions gateway. `redacted_thinking` and video inputs are rejected with 400. An officially supported alternative remains Alibaba Cloud ModelStudio Coding Plan (`https://coding.dashscope.aliyuncs.com/apps/anthropic`).
 </details>
 
 ---
@@ -140,7 +140,7 @@ The live catalog comes from `GET /v1/models` and is cached for 10 minutes. As of
 
 ## Input formats
 
-All requests are forwarded to the gateway byte-for-byte, so anything the gateway understands works here.
+`POST /v1/chat/completions` is forwarded byte-for-byte unless `upstream.chat` is `normalize`. Anything the gateway understands on that route works here. `/v1/responses` and `/v1/messages` keep distinct roles, parallel tool calls, thinking and images; a modality that cannot be mapped (video, PDF, `redacted_thinking`) is `400` and is not sent upstream.
 
 | Input | Content part | Notes |
 |---|---|---|
@@ -166,39 +166,78 @@ Qwen returns its reasoning in a **non-standard field**: `message.reasoning_conte
 
 | Command | What it does |
 |---|---|
-| `login` | Runs the OAuth device flow, stores the credentials, prints the plan |
-| `serve` | Runs the local proxy (`--host`, `--port`) |
-| `status` | Shows the plan, the remaining token lifetime and the local key |
-| `models` | Prints the gateway model catalog |
-| `logout` | Revokes the refresh token server-side and deletes the local credentials |
-| `healthcheck` | Probes a running instance |
+| `login` | Runs the OAuth device flow, stores the credentials, prints the plan. `--no-browser` skips the browser. 429/5xx lengthen the poll and honor `Retry-After` |
+| `serve` | Runs the local proxy. `--host` and `--port` stay the names they have today and must be loopback |
+| `status` | Shows the plan, the remaining token lifetime, the local client key, the lock method and whether the admin API is configured. It does not print the admin key |
+| `models` | Prints the gateway model catalog. A 401 refreshes once and retries once |
+| `logout` | Revokes the refresh token server-side and then deletes the local credentials |
+| `healthcheck` | Probes a running instance. `--port` overrides the configured port |
+| `admin-key` | Creates `$HOME/admin-key` (mode 0600) and prints it. `serve` never creates this file |
 
 ## Configuration
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `QWEN_SUB_PROXY_HOME` | `~/.config/qwen-sub-proxy` | Configuration directory |
-| `QWEN_SUB_PROXY_KEY` | generated | Fixed local API key instead of the generated one |
-| `QWEN_SUB_PROXY_LABEL` | `com.qwen-sub-proxy` | launchd label used by `scripts/install.sh` |
+Precedence is **flags > environment > `config.json` > built-in defaults**. A missing `config.json` is normal: the process keeps the defaults below. The file is JSON (Go duration strings such as `10m`, booleans `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`). Unknown JSON fields are rejected and the previous snapshot stays in effect.
+
+Hot reload watches the file's mtime and size (`reload.poll_interval`, default `2s`). `SIGHUP` and `POST /admin/v1/reload` reread the file and the process environment. Flags passed at startup stay pinned. `listen.host`, `listen.port`, `paths.home`, `paths.config` and `paths.credentials` are startup values; a later change is reported as `restart_required` and does not rebind the socket.
+
+| Field | Default | Environment | Flag |
+|---|---|---|---|
+| `listen.host` | `127.0.0.1` | `QWEN_SUB_PROXY_HOST` | `serve --host` |
+| `listen.port` | `8791` | `QWEN_SUB_PROXY_PORT` | `serve --port` |
+| client key | `$HOME/client-key`, created if missing | `QWEN_SUB_PROXY_KEY` | `--client-key-file` |
+| admin key | unset, admin API off | `QWEN_SUB_PROXY_ADMIN_KEY` | `--admin-key-file` |
+| home | `~/.config/qwen-sub-proxy` | `QWEN_SUB_PROXY_HOME` | `--home` |
+| config file | `$HOME/config.json` | `QWEN_SUB_PROXY_CONFIG` | `--config` |
+| credentials | `$HOME/credentials.json` | `QWEN_SUB_PROXY_CREDENTIALS` | `--credentials` |
+| `upstream.chat` | `passthrough` | `QWEN_SUB_PROXY_CHAT_MODE` | |
+| `upstream.responses` | `convert` (`probe` optional) | `QWEN_SUB_PROXY_RESPONSES_MODE` | |
+| `upstream.messages` | `convert` (`probe` optional) | `QWEN_SUB_PROXY_MESSAGES_MODE` | |
+| `thinking.inject` | `false` | `QWEN_SUB_PROXY_THINKING_INJECT` | |
+| `thinking.default_effort` | `medium` | `QWEN_SUB_PROXY_THINKING_EFFORT` | |
+| `limits.apply_output_cap` | `false` | `QWEN_SUB_PROXY_APPLY_OUTPUT_CAP` | |
+| `gateway.follow_redirects` | `false` | `QWEN_SUB_PROXY_FOLLOW_REDIRECTS` | |
+| `oauth.refresh_leeway` | `60s` | `QWEN_SUB_PROXY_REFRESH_LEEWAY` | |
+| `gateway.stream_idle_timeout` | `0` (off) | `QWEN_SUB_PROXY_STREAM_IDLE_TIMEOUT` | |
+| `gateway.stream_max_lifetime` | `0` (off) | `QWEN_SUB_PROXY_STREAM_MAX_LIFETIME` | |
+| `models.cache_ttl` | `10m` | `QWEN_SUB_PROXY_MODELS_TTL` | |
+| `reload.poll_interval` | `2s` | `QWEN_SUB_PROXY_RELOAD_INTERVAL` | |
+
+OAuth base URL, client id, scope, web origin and timeout, plus gateway base URL, User-Agent, header timeout, dial timeout, max body and log level, are in the same file. The full table is in [docs/implementation-plan.md](docs/implementation-plan.md). `QWEN_SUB_PROXY_LABEL` is only the launchd label used by `scripts/install.sh`.
+
+`PUT /admin/v1/config` replaces the file. An empty `client_key` or `admin_key` in that body keeps the previous file value. The admin API requires the admin key, is localhost-only, and stays 404 while the key is empty.
 
 | File | Contents |
 |---|---|
-| `~/.config/qwen-sub-proxy/credentials.json` | OAuth token pair, mode `0600` |
-| `~/.config/qwen-sub-proxy/client-key` | Local API key for the proxy, mode `0600` |
+| `~/.config/qwen-sub-proxy/credentials.json` | OAuth token pair, mode `0600`. Not the official CLI credential file |
+| `~/.config/qwen-sub-proxy/client-key` | Local API key for inference, mode `0600` |
+| `~/.config/qwen-sub-proxy/admin-key` | Admin key, created only by `admin-key` |
+| `~/.config/qwen-sub-proxy/config.json` | Optional. Absent means defaults |
+
+### Existing deploy
+
+A systemd unit named `qwen-sub-proxy` that runs `serve` with `QWEN_SUB_PROXY_HOME=/opt/qwen-sub-proxy/config` keeps working: listen address `127.0.0.1:8791`, client key `/opt/qwen-sub-proxy/config/client-key`, credentials beside it. Do not add a `config.json` unless you want to change a default. No migration. The one behavior change without a config file is that the gateway client no longer follows redirects.
 
 ## Endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/v1/chat/completions` | OpenAI Chat Completions, streaming and non-streaming |
-| `GET` | `/v1/models` | Model catalog (cached) |
-| `GET` | `/health` | Service state: plan, token lifetime, cached models — never a token |
+| `POST` | `/v1/chat/completions` | OpenAI Chat Completions. Default is a byte passthrough, streaming and non-streaming |
+| `POST` | `/v1/responses` | OpenAI Responses, converted to Chat unless `upstream.responses=probe` finds a native 2xx |
+| `POST` | `/v1/messages` | Anthropic Messages, converted the same way. Accepts `Authorization: Bearer` or `x-api-key` |
+| `GET` | `/v1/models` | OpenAI model list plus gateway `context_window_tokens` and `input_modalities` when present. Cached. 401 retries once; 403 does not return a stale list; 5xx may |
+| `GET` | `/health` | Plan, token lifetime, cached models — never a token or a key |
+| `GET` | `/admin/v1/config` | Redacted effective config. 404 until an admin key is configured |
+| `PUT` | `/admin/v1/config` | Replace `config.json`, then reload |
+| `POST` | `/admin/v1/reload` | Reread the file and the environment |
 
 ## How token refresh works
 
-- The access token is short-lived. The proxy refreshes it 60 seconds before it expires, and once more if the gateway answers `401`.
-- A refresh rotates the token pair. The new refresh token is written to disk **before** the in-memory copy is replaced.
+- The access token is short-lived. The proxy refreshes it 60 seconds before it expires (`oauth.refresh_leeway`), and once more if the gateway answers `401`.
+- The 401 retry runs only when the credential file still holds the access token the gateway rejected. If another process already rotated it, this process adopts the file and does not call the token endpoint.
+- Refresh takes a cross-process lock (`credentials.json.lock`: `flock`, 60s stale, 100ms × 350, `O_NOFOLLOW`). `status` prints `credential_lock: flock` on Linux and macOS.
+- A refresh rotates the token pair when the token endpoint returns a new refresh token. If that response omits the refresh token, the current one is kept. The file is written **before** the in-memory copy is replaced.
 - Concurrent requests share a single refresh: a burst of parallel `401`s causes exactly one token exchange.
+- Inference is not retried on 402, 429 or 5xx. The gateway client does not follow redirects unless `gateway.follow_redirects` is true.
 - A failed refresh is reported to every waiting request, so a burst never turns into a storm of token calls.
 - If the refresh token itself is rejected (`invalid_grant`), the proxy answers `401 reauthentication_required`, keeps the credentials on disk and reports `logged_in:false` in `/health`. Run `qwen-sub-proxy login` again.
 
@@ -228,15 +267,17 @@ You are responsible for how you use your own subscription.
 ## Development
 
 ```
-cmd/qwen-sub-proxy   CLI entry point: serve | login | status | models | logout | healthcheck
-internal/config      Paths, User-Agent, defaults
-internal/creds       Credential storage (0600/0700, atomic writes) and the local API key
-internal/oauth       Device flow, token exchange, refresh, userinfo, revoke
-internal/tokenmgr    Access token lifecycle, single-flight refresh
-internal/gateway     HTTP client for api.qwen.ai
-internal/proxy       HTTP server: /v1/chat/completions, /v1/models, /health
-docs/protocol.md     The OAuth and gateway contract, as observed
-scripts/             install.sh, uninstall.sh, smoke.sh, zcode-provider.py
+cmd/qwen-sub-proxy        CLI: serve | login | status | models | logout | healthcheck | admin-key
+internal/config           Paths, config.json, flags/env/file merge, hot reload
+internal/creds            Credential storage (0600/0700, atomic writes), local keys, flock
+internal/oauth            Device flow, token exchange, refresh, userinfo, revoke, poll backoff
+internal/tokenmgr         Access token lifecycle, single-flight refresh, rejected-token compare
+internal/gateway          HTTP client for api.qwen.ai; redirects off by default
+internal/convert          Chat normalize, Responses and Messages conversion, SSE
+internal/proxy            HTTP server, admin API, probe cache
+docs/protocol.md          The OAuth and gateway contract
+docs/implementation-plan.md  The accepted design, including the live-token checklist
+scripts/                  install.sh, uninstall.sh, smoke.sh, zcode-provider.py
 ```
 
 ```bash

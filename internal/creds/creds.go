@@ -75,6 +75,10 @@ func Save(path string, c *Credentials) error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}

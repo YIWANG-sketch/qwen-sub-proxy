@@ -1,18 +1,18 @@
 package proxy
 
 import (
-	"errors"
-	"io"
+	"context"
 	"net/http"
 	"strings"
 	"time"
 
-	"qwen-sub-proxy/internal/tokenmgr"
+	"qwen-sub-proxy/internal/convert/chatnorm"
 )
 
 // handleChat forwards a chat completion request to the Qwen subscription
-// gateway. On an upstream 401 the access token is refreshed once and the
-// request is replayed exactly once.
+// gateway. The default mode copies the body unchanged. Normalize only fills
+// fields the client left out. On an upstream 401 the access token is
+// refreshed once and the request is replayed exactly once.
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	status := http.StatusOK
@@ -23,79 +23,40 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, "invalid_request_error", "method_not_allowed", "only POST is supported")
 		return
 	}
-
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.opts.MaxBodyBytes))
+	body, code, err := s.readBody(w, r)
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			status = http.StatusRequestEntityTooLarge
+		status = code
+		if code == http.StatusRequestEntityTooLarge {
 			writeError(w, status, "invalid_request_error", "request_too_large", "request body exceeds the configured limit")
 			return
 		}
-		status = http.StatusBadRequest
 		writeError(w, status, "invalid_request_error", "invalid_body", "cannot read request body")
 		return
 	}
-
-	token, err := s.opts.Tokens.AccessToken(r.Context())
-	if err != nil {
-		if errors.Is(err, tokenmgr.ErrReauthentication) {
-			status = http.StatusUnauthorized
-			writeError(w, status, "authentication_error", "reauthentication_required", "run `qwen-sub-proxy login` again")
-			return
-		}
-		status = http.StatusServiceUnavailable
-		writeError(w, status, "authentication_error", "token_unavailable", "no usable access token: "+err.Error())
-		return
-	}
-
-	resp, err := s.opts.Gateway.Do(r.Context(), http.MethodPost, "/chat/completions", token, body)
-	if err != nil {
-		status = http.StatusBadGateway
-		writeError(w, status, "upstream_error", "upstream_unreachable", err.Error())
-		return
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		resp.Body.Close()
-		newToken, refreshErr := s.opts.Tokens.ForceRefresh(r.Context())
-		if refreshErr != nil {
-			if errors.Is(refreshErr, tokenmgr.ErrReauthentication) {
-				status = http.StatusUnauthorized
-				writeError(w, status, "authentication_error", "reauthentication_required", "run `qwen-sub-proxy login` again")
-				return
-			}
-			status = http.StatusBadGateway
-			writeError(w, status, "upstream_error", "token_refresh_failed", refreshErr.Error())
-			return
-		}
-		resp, err = s.opts.Gateway.Do(r.Context(), http.MethodPost, "/chat/completions", newToken, body)
+	if s.settings().ChatMode == "normalize" {
+		cur := s.settings()
+		next, err := chatnorm.Apply(body, chatnorm.Options{
+			InjectThinking: cur.ThinkingInject,
+			Effort:         cur.ThinkingEffort,
+			ApplyOutputCap: cur.ApplyOutputCap,
+		})
 		if err != nil {
-			status = http.StatusBadGateway
-			writeError(w, status, "upstream_error", "upstream_unreachable", err.Error())
+			status = s.writeAPIError(w, "chat", err)
 			return
 		}
+		body = next
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	resp, err := s.doUpstream(ctx, http.MethodPost, "/chat/completions", body)
+	if err != nil {
+		status = s.writeUpstreamFailure(w, "chat", err)
+		return
 	}
 	defer resp.Body.Close()
-
 	status = resp.StatusCode
-	copyHeader(w.Header(), resp.Header, "Content-Type")
-	copyHeader(w.Header(), resp.Header, "x-request-id")
-	copyHeader(w.Header(), resp.Header, "x-gateway-request-id")
-	// Rate limit hints have to reach the client, it uses them for backoff.
-	copyHeader(w.Header(), resp.Header, "Retry-After")
-
-	if isEventStream(resp.Header.Get("Content-Type")) {
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(resp.StatusCode)
-		streamBody(w, resp.Body)
-		return
-	}
-
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	s.relay(ctx, cancel, w, resp)
 }
 
 // copyHeader copies a single response header from the upstream response.
