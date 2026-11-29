@@ -61,7 +61,9 @@
 
 `thinking.inject` 和 `limits.apply_output_cap` 默认 **false**，这样打开 `normalize` 也不会突然给老客户端加思考预算。不注入 `metadata`、`cache_control`、`reasoning_effort`、`X-DashScope-*`，也不改 User-Agent。dsh 关于 `reasoning_effort` 和 `cache_control` 的说法只在 live 清单通过之后，才允许加一个默认关闭的开关。
 
-Chat 透传已经把角色、工具增量、图片和 `reasoning_content` 原样交给网关。转换层要达到同样的粒度，而不是在透传路径上再解析一遍。
+`thinking.clamp_budget` 默认 **true**。出站身体同时有 `thinking_budget` 和 `max_tokens` / `max_completion_tokens`，且预算不小于上限时，预算收到 `limit-1`（上限 ≤1 则删掉该字段）。不提高上限。Chat 透传只改这个字段。
+
+Chat 透传已经把角色、工具增量、图片和 `reasoning_content` 原样交给网关，除了上一句的预算钳制。转换层要达到同样的粒度，而不是在透传路径上再解析一遍。
 
 ## 4. `POST /v1/chat/completions`
 
@@ -287,6 +289,7 @@ admin key 的文件默认是 `$HOME/admin-key`，权限 0600。不存在且环�
 | `upstream.messages` | `convert` | `QWEN_SUB_PROXY_MESSAGES_MODE` | 无 | 是 |
 | `thinking.inject` | `false` | `QWEN_SUB_PROXY_THINKING_INJECT` | 无 | 是 |
 | `thinking.default_effort` | `medium` | `QWEN_SUB_PROXY_THINKING_EFFORT` | 无 | 是 |
+| `thinking.clamp_budget` | `true` | `QWEN_SUB_PROXY_CLAMP_THINKING_BUDGET` | `serve --clamp-thinking-budget` | 是 |
 | `limits.apply_output_cap` | `false` | `QWEN_SUB_PROXY_APPLY_OUTPUT_CAP` | 无 | 是 |
 | `reload.poll_interval` | `2s` | `QWEN_SUB_PROXY_RELOAD_INTERVAL` | 无 | 是 |
 | `log.level` | `info` | `QWEN_SUB_PROXY_LOG_LEVEL` | 无 | 是 |

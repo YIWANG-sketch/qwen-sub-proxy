@@ -9,7 +9,7 @@ import (
 func TestPrepareKeepsSystemBlocksToolsAndThinking(t *testing.T) {
 	body := []byte(`{
 		"model":"qwen3.8-max",
-		"max_tokens":128,
+		"max_tokens":4096,
 		"system":[{"type":"text","text":"one"},{"type":"text","text":"two"}],
 		"messages":[
 			{"role":"user","content":[
@@ -73,6 +73,69 @@ func TestPrepareKeepsSystemBlocksToolsAndThinking(t *testing.T) {
 	}
 	if strings.Contains(string(prepared.Body), "user_id") || strings.Contains(string(prepared.Body), "metadata") {
 		t.Fatal("metadata was forwarded")
+	}
+}
+
+func TestPrepareClampsQwen4BudgetTokens(t *testing.T) {
+	body := []byte(`{"model":"qwen4-max","max_tokens":64000,"stream":false,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":131072}}`)
+	prepared, err := Prepare(body, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chat map[string]any
+	if err := json.Unmarshal(prepared.Body, &chat); err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Stream || chat["stream"] != false {
+		t.Fatal("stream flag changed")
+	}
+	if chat["max_tokens"] != float64(64000) || chat["thinking_budget"] != float64(63999) {
+		t.Fatalf("max/budget = %v %v", chat["max_tokens"], chat["thinking_budget"])
+	}
+	if chat["enable_thinking"] != true {
+		t.Fatal("thinking was disabled")
+	}
+}
+
+func TestPrepareClampsInjectedEffortAndTinyLimit(t *testing.T) {
+	high := []byte(`{"model":"qwen4-max","max_tokens":64000,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	prepared, err := Prepare(high, Options{InjectThinking: true, Effort: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chat map[string]any
+	if err := json.Unmarshal(prepared.Body, &chat); err != nil {
+		t.Fatal(err)
+	}
+	if !prepared.Stream || chat["thinking_budget"] != float64(63999) || chat["max_tokens"] != float64(64000) {
+		t.Fatalf("injected = stream %v budget %v max %v", prepared.Stream, chat["thinking_budget"], chat["max_tokens"])
+	}
+	tiny := []byte(`{"model":"qwen4-max","max_tokens":1,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":131072}}`)
+	prepared, err = Prepare(tiny, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat = map[string]any{}
+	if err := json.Unmarshal(prepared.Body, &chat); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := chat["thinking_budget"]; ok {
+		t.Fatalf("tiny limit kept budget %v", chat["thinking_budget"])
+	}
+	if chat["enable_thinking"] != true || chat["max_tokens"] != float64(1) {
+		t.Fatalf("tiny = %v %v", chat["enable_thinking"], chat["max_tokens"])
+	}
+	floor := []byte(`{"model":"qwen4-max","max_tokens":2,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":9}}`)
+	prepared, err = Prepare(floor, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat = map[string]any{}
+	if err := json.Unmarshal(prepared.Body, &chat); err != nil {
+		t.Fatal(err)
+	}
+	if chat["thinking_budget"] != float64(1) {
+		t.Fatalf("floor budget = %v", chat["thinking_budget"])
 	}
 }
 

@@ -77,6 +77,7 @@ Usage:
   qwen-sub-proxy serve [--host H] [--port P] [--home DIR] [--config FILE]
                        [--credentials FILE] [--client-key-file FILE]
                        [--admin-key-file FILE]
+                       [--clamp-thinking-budget true|false]
   qwen-sub-proxy login [--no-browser] [--home DIR] [--config FILE] [--credentials FILE]
   qwen-sub-proxy status [--home DIR] [--config FILE] [--credentials FILE]
   qwen-sub-proxy models [--home DIR] [--config FILE] [--credentials FILE]
@@ -199,6 +200,7 @@ func runServe(args []string) error {
 	fs.Int("port", 0, "listen port")
 	fs.String("client-key-file", "", "file containing the local client key")
 	fs.String("admin-key-file", "", "file containing the admin key")
+	fs.String("clamp-thinking-budget", "", "true or false; keep thinking_budget below the max token limit")
 	pathFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err

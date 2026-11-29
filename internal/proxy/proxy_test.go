@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"qwen-sub-proxy/internal/config"
 	"qwen-sub-proxy/internal/creds"
 	"qwen-sub-proxy/internal/gateway"
 )
@@ -280,4 +281,126 @@ func TestHealthDoesNotLeakCredentials(t *testing.T) {
 	if !strings.Contains(string(body), `"member_type":"pro"`) {
 		t.Fatalf("health body misses the plan: %s", body)
 	}
+}
+
+func TestRoutesClampQwen4HighBudget(t *testing.T) {
+	tokens := &fakeTokens{token: "upstream-token"}
+	type captured struct {
+		path string
+		body string
+	}
+	start := func(t *testing.T, current func() config.Settings) (*httptest.Server, *captured) {
+		t.Helper()
+		got := &captured{}
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			got.path = r.URL.Path
+			got.body = string(raw)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"message":"stub"}}`)
+		}))
+		t.Cleanup(gw.Close)
+		client := gateway.NewClient("qwen-sub-proxy/test")
+		client.BaseURL = gw.URL
+		opts := Options{ClientKey: testKey, Tokens: tokens, Gateway: client}
+		if current != nil {
+			opts.Current = current
+		}
+		proxyServer := httptest.NewServer(New(opts).Handler())
+		t.Cleanup(proxyServer.Close)
+		return proxyServer, got
+	}
+	post := func(t *testing.T, server *httptest.Server, path, body string) {
+		t.Helper()
+		resp := doRequest(t, http.MethodPost, server.URL+path, testKey, body)
+		resp.Body.Close()
+	}
+
+	t.Run("chat passthrough", func(t *testing.T) {
+		server, got := start(t, nil)
+		const original = `{"model":"qwen4-max","stream":false,"max_completion_tokens":64000,"thinking_budget":131072,"messages":[{"role":"user","content":"hi"}]}`
+		post(t, server, "/v1/chat/completions", original)
+		const want = `{"model":"qwen4-max","stream":false,"max_completion_tokens":64000,"thinking_budget":63999,"messages":[{"role":"user","content":"hi"}]}`
+		if got.path != "/chat/completions" || got.body != want {
+			t.Fatalf("path %s body %s", got.path, got.body)
+		}
+	})
+	t.Run("chat stream", func(t *testing.T) {
+		server, got := start(t, nil)
+		const original = `{"model":"qwen4-max","stream":true,"max_completion_tokens":64000,"thinking_budget":131072}`
+		post(t, server, "/v1/chat/completions", original)
+		const want = `{"model":"qwen4-max","stream":true,"max_completion_tokens":64000,"thinking_budget":63999}`
+		if got.body != want {
+			t.Fatalf("body %s", got.body)
+		}
+	})
+	t.Run("chat passthrough leaves a legal body", func(t *testing.T) {
+		server, got := start(t, nil)
+		const original = `{"model":"qwen4-max","reasoning_effort":"high","max_completion_tokens":64000}`
+		post(t, server, "/v1/chat/completions", original)
+		if got.body != original {
+			t.Fatalf("body %s", got.body)
+		}
+	})
+	t.Run("chat clamp off", func(t *testing.T) {
+		server, got := start(t, func() config.Settings {
+			return config.Settings{ChatMode: "passthrough", ClampThinkingBudget: false, MaxBodyBytes: 1 << 20}
+		})
+		const original = `{"model":"qwen4-max","max_completion_tokens":64000,"thinking_budget":131072}`
+		post(t, server, "/v1/chat/completions", original)
+		if got.body != original {
+			t.Fatalf("body %s", got.body)
+		}
+	})
+	t.Run("chat normalize inject", func(t *testing.T) {
+		server, got := start(t, func() config.Settings {
+			return config.Settings{
+				ChatMode:            "normalize",
+				ThinkingInject:      true,
+				ThinkingEffort:      "high",
+				ClampThinkingBudget: true,
+				MaxBodyBytes:        1 << 20,
+			}
+		})
+		post(t, server, "/v1/chat/completions", `{"model":"qwen4-max","max_completion_tokens":64000,"messages":[{"role":"user","content":"hi"}]}`)
+		var root map[string]any
+		if err := json.Unmarshal([]byte(got.body), &root); err != nil {
+			t.Fatal(err)
+		}
+		if root["thinking_budget"] != float64(63999) || root["max_completion_tokens"] != float64(64000) {
+			t.Fatalf("normalized = %s", got.body)
+		}
+		if _, ok := root["max_tokens"]; ok {
+			t.Fatalf("max_tokens invented: %s", got.body)
+		}
+	})
+	t.Run("responses", func(t *testing.T) {
+		server, got := start(t, nil)
+		post(t, server, "/v1/responses", `{"model":"qwen4-max","input":"hi","max_output_tokens":64000,"reasoning":{"effort":"high"},"stream":true}`)
+		if got.path != "/chat/completions" {
+			t.Fatalf("path %s", got.path)
+		}
+		var root map[string]any
+		if err := json.Unmarshal([]byte(got.body), &root); err != nil {
+			t.Fatal(err)
+		}
+		if root["stream"] != true || root["max_tokens"] != float64(64000) || root["thinking_budget"] != float64(63999) {
+			t.Fatalf("responses chat = %s", got.body)
+		}
+	})
+	t.Run("messages", func(t *testing.T) {
+		server, got := start(t, nil)
+		post(t, server, "/v1/messages", `{"model":"qwen4-max","max_tokens":64000,"stream":false,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":131072}}`)
+		if got.path != "/chat/completions" {
+			t.Fatalf("path %s", got.path)
+		}
+		var root map[string]any
+		if err := json.Unmarshal([]byte(got.body), &root); err != nil {
+			t.Fatal(err)
+		}
+		if root["stream"] != false || root["max_tokens"] != float64(64000) || root["thinking_budget"] != float64(63999) {
+			t.Fatalf("messages chat = %s", got.body)
+		}
+	})
 }

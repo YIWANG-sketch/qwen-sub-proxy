@@ -16,6 +16,9 @@ type Options struct {
 	InjectThinking bool
 	Effort         string
 	ApplyOutputCap bool
+	// AllowBudgetAboveLimit leaves a thinking_budget that is greater than or
+	// equal to max_tokens. The zero value clamps.
+	AllowBudgetAboveLimit bool
 }
 
 // Prepared is a chat request built from a Messages request.
@@ -131,6 +134,9 @@ func Prepare(body []byte, opt Options) (*Prepared, error) {
 	}
 	if err := applyThinking(chat, model, raw["thinking"], opt); err != nil {
 		return nil, err
+	}
+	if !opt.AllowBudgetAboveLimit {
+		convert.FitThinkingBudget(chat)
 	}
 	encoded, err := convert.Marshal(chat)
 	if err != nil {

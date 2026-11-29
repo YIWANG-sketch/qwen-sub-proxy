@@ -195,12 +195,13 @@ func (s *Server) settings() config.Settings {
 		return s.opts.Current()
 	}
 	return config.Settings{
-		MaxBodyBytes:   s.opts.MaxBodyBytes,
-		ModelsCacheTTL: s.opts.ModelCacheTTL,
-		ChatMode:       "passthrough",
-		ResponsesMode:  "convert",
-		MessagesMode:   "convert",
-		LogLevel:       "info",
+		MaxBodyBytes:        s.opts.MaxBodyBytes,
+		ModelsCacheTTL:      s.opts.ModelCacheTTL,
+		ChatMode:            "passthrough",
+		ResponsesMode:       "convert",
+		MessagesMode:        "convert",
+		ClampThinkingBudget: true,
+		LogLevel:            "info",
 	}
 }
 

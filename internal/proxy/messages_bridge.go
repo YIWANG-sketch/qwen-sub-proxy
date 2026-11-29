@@ -9,9 +9,10 @@ import (
 
 func responsesPrepareMessages(body []byte, cur config.Settings) (*messages.Prepared, error) {
 	return messages.Prepare(body, messages.Options{
-		InjectThinking: cur.ThinkingInject,
-		Effort:         cur.ThinkingEffort,
-		ApplyOutputCap: cur.ApplyOutputCap,
+		InjectThinking:        cur.ThinkingInject,
+		Effort:                cur.ThinkingEffort,
+		ApplyOutputCap:        cur.ApplyOutputCap,
+		AllowBudgetAboveLimit: !cur.ClampThinkingBudget,
 	})
 }
 

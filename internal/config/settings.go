@@ -39,6 +39,7 @@ const (
 	EnvMessagesMode    = "QWEN_SUB_PROXY_MESSAGES_MODE"
 	EnvThinkingInject  = "QWEN_SUB_PROXY_THINKING_INJECT"
 	EnvThinkingEffort  = "QWEN_SUB_PROXY_THINKING_EFFORT"
+	EnvClampThinking   = "QWEN_SUB_PROXY_CLAMP_THINKING_BUDGET"
 	EnvApplyOutputCap  = "QWEN_SUB_PROXY_APPLY_OUTPUT_CAP"
 	EnvReloadInterval  = "QWEN_SUB_PROXY_RELOAD_INTERVAL"
 	EnvLogLevel        = "QWEN_SUB_PROXY_LOG_LEVEL"
@@ -80,9 +81,10 @@ type Settings struct {
 	ResponsesMode string
 	MessagesMode  string
 
-	ThinkingInject bool
-	ThinkingEffort string
-	ApplyOutputCap bool
+	ThinkingInject      bool
+	ThinkingEffort      string
+	ClampThinkingBudget bool
+	ApplyOutputCap      bool
 
 	ReloadPollInterval time.Duration
 	LogLevel           string
@@ -138,6 +140,7 @@ type PublicView struct {
 	Thinking struct {
 		Inject        bool   `json:"inject"`
 		DefaultEffort string `json:"default_effort"`
+		ClampBudget   bool   `json:"clamp_budget"`
 	} `json:"thinking"`
 	Limits struct {
 		ApplyOutputCap bool `json:"apply_output_cap"`
@@ -185,6 +188,7 @@ func (s Settings) Redacted(restartRequired []string) PublicView {
 	view.Upstream.Messages = s.MessagesMode
 	view.Thinking.Inject = s.ThinkingInject
 	view.Thinking.DefaultEffort = s.ThinkingEffort
+	view.Thinking.ClampBudget = s.ClampThinkingBudget
 	view.Limits.ApplyOutputCap = s.ApplyOutputCap
 	view.Reload.PollInterval = s.ReloadPollInterval.String()
 	view.Log.Level = s.LogLevel
@@ -194,29 +198,30 @@ func (s Settings) Redacted(restartRequired []string) PublicView {
 
 func builtinDefaults() Settings {
 	return Settings{
-		ListenHost:         DefaultHost,
-		ListenPort:         DefaultPort,
-		OAuthBaseURL:       "https://auth.qwen.ai",
-		OAuthClientID:      "qwen-code-cli",
-		OAuthScope:         "model:invoke profile:read",
-		OAuthWebOrigin:     "https://chat.qwen.ai",
-		OAuthTimeout:       30 * time.Second,
-		RefreshLeeway:      60 * time.Second,
-		GatewayBaseURL:     "https://api.qwen.ai/compatible-mode/v1",
-		UserAgent:          UserAgent(),
-		HeaderTimeout:      120 * time.Second,
-		DialTimeout:        10 * time.Second,
-		MaxBodyBytes:       32 << 20,
-		FollowRedirects:    false,
-		ModelsCacheTTL:     10 * time.Minute,
-		ChatMode:           "passthrough",
-		ResponsesMode:      "convert",
-		MessagesMode:       "convert",
-		ThinkingInject:     false,
-		ThinkingEffort:     "medium",
-		ApplyOutputCap:     false,
-		ReloadPollInterval: 2 * time.Second,
-		LogLevel:           "info",
+		ListenHost:          DefaultHost,
+		ListenPort:          DefaultPort,
+		OAuthBaseURL:        "https://auth.qwen.ai",
+		OAuthClientID:       "qwen-code-cli",
+		OAuthScope:          "model:invoke profile:read",
+		OAuthWebOrigin:      "https://chat.qwen.ai",
+		OAuthTimeout:        30 * time.Second,
+		RefreshLeeway:       60 * time.Second,
+		GatewayBaseURL:      "https://api.qwen.ai/compatible-mode/v1",
+		UserAgent:           UserAgent(),
+		HeaderTimeout:       120 * time.Second,
+		DialTimeout:         10 * time.Second,
+		MaxBodyBytes:        32 << 20,
+		FollowRedirects:     false,
+		ModelsCacheTTL:      10 * time.Minute,
+		ChatMode:            "passthrough",
+		ResponsesMode:       "convert",
+		MessagesMode:        "convert",
+		ThinkingInject:      false,
+		ThinkingEffort:      "medium",
+		ClampThinkingBudget: true,
+		ApplyOutputCap:      false,
+		ReloadPollInterval:  2 * time.Second,
+		LogLevel:            "info",
 	}
 }
 
@@ -397,6 +402,9 @@ func applyFile(s *Settings, doc *fileDoc) error {
 		if err := assignString(&s.ThinkingEffort, doc.Thinking.DefaultEffort); err != nil {
 			return err
 		}
+		if doc.Thinking.ClampBudget != nil {
+			s.ClampThinkingBudget = *doc.Thinking.ClampBudget
+		}
 	}
 	if doc.Limits != nil && doc.Limits.ApplyOutputCap != nil {
 		s.ApplyOutputCap = *doc.Limits.ApplyOutputCap
@@ -497,6 +505,12 @@ func applyEnv(s *Settings, env map[string]string) error {
 	if err = assignEnvString(&s.ThinkingEffort, env, EnvThinkingEffort); err != nil {
 		return err
 	}
+	if v := strings.TrimSpace(env[EnvClampThinking]); v != "" {
+		s.ClampThinkingBudget, err = parseBool(v)
+		if err != nil {
+			return fmt.Errorf("thinking clamp budget: %w", err)
+		}
+	}
 	if v := strings.TrimSpace(env[EnvApplyOutputCap]); v != "" {
 		s.ApplyOutputCap, err = parseBool(v)
 		if err != nil {
@@ -525,6 +539,13 @@ func applyFlags(s *Settings, flags map[string]string) error {
 			return fmt.Errorf("port: %w", err)
 		}
 		s.ListenPort = port
+	}
+	if v := strings.TrimSpace(flags["clamp-thinking-budget"]); v != "" {
+		parsed, err := parseBool(v)
+		if err != nil {
+			return fmt.Errorf("thinking.clamp_budget: %w", err)
+		}
+		s.ClampThinkingBudget = parsed
 	}
 	return nil
 }
@@ -724,6 +745,7 @@ func changedFields(prev, next Settings) []string {
 	add("upstream.messages", prev.MessagesMode != next.MessagesMode)
 	add("thinking.inject", prev.ThinkingInject != next.ThinkingInject)
 	add("thinking.default_effort", prev.ThinkingEffort != next.ThinkingEffort)
+	add("thinking.clamp_budget", prev.ClampThinkingBudget != next.ClampThinkingBudget)
 	add("limits.apply_output_cap", prev.ApplyOutputCap != next.ApplyOutputCap)
 	add("reload.poll_interval", prev.ReloadPollInterval != next.ReloadPollInterval)
 	add("log.level", prev.LogLevel != next.LogLevel)

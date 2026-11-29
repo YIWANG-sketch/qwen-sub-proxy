@@ -175,6 +175,19 @@ CLI 用 [`tokenLimits.ts`](https://github.com/QwenLM/qwen-code/blob/0fbc9574e311
 
 本仓库 README 给 ZCode 的 max output 是 131072，和这条非思考钳制相同，和 `qwen3.8` 的 65536 自动上限不同。目录本身没有 max output 字段，见下一节。
 
+### `thinking_budget` 与输出上限
+
+`qwen4-max` 上，思考和回答共用同一个输出上限。网关报错文案是 `max_completion_tokens [N] must be greater than thinking_budget [M]`（身体里的字段即使叫 `max_tokens`，报错也用这个名字）。[Qwen Code #17258](https://github.com/QwenLM/qwen-code/issues/17258) 的实测（2026-11-16）里相等可以通过，所以实际规则更接近 `>=`；`qwen3.8` / `qwen3.7` 仍接受上限小于预算。本代理按报错文案的严格不等式处理。
+
+钉死的 `0fbc957` **不**把 `thinking_budget` 压到调用方的上限以下，也**不**为了预算去抬高调用方已经给出的 `max_tokens`。两件事是分开算的：
+
+- 订阅分支只在字段缺失时按上一张表写 `thinking_budget`（`pipeline.ts` 约 1850–1894 行）。`qwen4-max` 的 medium 和 high 都是 131072，xhigh / max 是 262144。
+- 自动 `max_tokens` 来自 `tokenLimits.ts` 的 `QWEN4_OUTPUT_EXTENDED`，思考模式是 262144。因此 high 的 131072 自然小于自动上限；xhigh / max 与自动上限相等。思考关闭时才把 `max_tokens` 和 `max_completion_tokens` **往下**钳到 131072（`pipeline.ts` 约 1897–1923 行）。窗口压缩或调用方自己的更小上限会原样留下，于是 131072 的预算配 64000 的上限会 400。
+
+本代理默认避免这组 400：出站 Chat 身体同时带 `thinking_budget` 和 `max_tokens` / `max_completion_tokens`（含 `limits.apply_output_cap` 补上的值，以及从 `max_output_tokens`、Anthropic `max_tokens`、`thinking.budget_tokens` 转来的值）时，把预算收到 `limit-1`。多个上限同时存在时取最小的正数。上限 ≤ 1 时没有既 ≥ 1 又严格更小的预算，于是删掉 `thinking_budget`，不改 `enable_thinking`。不提高调用方的上限。已经小于上限的预算不动，也不按比例再砍一刀。因此 64000 的上限配 high 档会变成预算 63999，回答只剩 1 个 token；要留回答空间就提高上限或把 effort 降到 low（4096），而不是等代理把上限抬高。
+
+开关是 `thinking.clamp_budget`，默认 `true`，热更新。设为 `false` 时三条路由都不改。Chat 透传只替换这个数字或删掉这个字段，其余字节保持原样。Chat 的 `reasoning_effort` 仍然不会被翻译成预算；Responses 的 `reasoning.effort` 会。
+
 ### 角色、工具、图片、思考回放
 
 订阅请求走通用 OpenAI Chat 转换器 [`converter.ts`](https://github.com/QwenLM/qwen-code/blob/0fbc9574e311da433fa92bf347e71557f19e44bd/packages/core/src/core/openaiContentGenerator/converter.ts)，再被上面的订阅整形盖住思考字段。转换器的输入是 Gemini 风格的 `contents`，不是直接的 OpenAI `messages`。落到线上的 Chat 形状是：
@@ -309,7 +322,7 @@ OpenAI SDK 客户端仍是 `maxRetries: config.maxRetries ?? 3`（`DEFAULT_MAX_R
 
 ### 本代理推理行为
 
-[`internal/proxy/chat.go`](../internal/proxy/chat.go) 对 `/v1/chat/completions` 做字节透传。401 时 `ForceRefresh` 再打一次。402/429/5xx 不重试。SSE 按块 flush，客户端断开通过请求 context 取消上游。
+[`internal/proxy/chat.go`](../internal/proxy/chat.go) 对 `/v1/chat/completions` 做字节透传。401 时 `ForceRefresh` 再打一次。402/429/5xx 不重试。SSE 按块 flush，客户端断开通过请求 context 取消上游。默认 `thinking.clamp_budget` 仍会在透传身体里改掉冲突的 `thinking_budget`，其余字节不动。
 
 缺口：`ForceRefresh` 不看「被拒的是哪一枚 token」。若令牌已经由别的请求换成新的，这次 401 仍会再旋转一次。`/v1/models` 根本不在 401 上刷新。默认 HTTP 客户端会跟随重定向，Bearer 可能被带到同主机的下一个 URL；CLI 用 `redirect: error`。
 
@@ -361,7 +374,8 @@ OpenAI SDK 客户端仍是 `maxRetries: config.maxRetries ?? 3`（`DEFAULT_MAX_R
 | `cache_control` | 订阅 provider 不发送 | 透传客户端自己带的 | 默认不要注入。dsh 的缓存说法待验证 |
 | `enable_thinking` / `thinking_budget` | 按表注入 | 只有客户端自己写了才透传 | 缺口。默认透传不能突然改身体 |
 | `stream_options.include_usage` | 流式总是带 | 透传 | 缺口，同上 |
-| `max_tokens` 钳制 | 按模型表，`qwen4-max` 非思考 131072 | 透传 | 缺口，同上 |
+| `max_tokens` 钳制 | 按模型表，`qwen4-max` 非思考 131072 | 透传；`limits.apply_output_cap` 默认关 | 自动上限仍默认不注入 |
+| `thinking_budget` 与输出上限 | 不比较。自动上限 262144 高于 high 档 131072；调用方更小的上限原样留下，可能 400 | 默认把预算收到严格小于 `max_tokens` / `max_completion_tokens` 的 `limit-1`，不提高上限 | 有意不同。见第 5 节 `thinking.clamp_budget` |
 | 角色 / 工具 / 图片 / 思考 | CLI 自己编成 Chat | 字节透传 Chat | 客户端已说 Chat 时是对齐的。代理不会把 Responses / Messages 编成 Chat |
 | `/v1/responses`、`/v1/messages` | 官方 fetch 直接拒绝 | 无此路由 | 缺口。见实现计划 |
 | 模型目录 | 保留 id、模态、上下文；403 不用缓存；401 刷新 | 重新编码后丢掉未知字段和 `object`；任何错误都可能回旧缓存；401 不刷新 | 缺口 |
