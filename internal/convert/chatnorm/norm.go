@@ -17,6 +17,9 @@ type Options struct {
 	InjectThinking bool
 	Effort         string
 	ApplyOutputCap bool
+	// AllowBudgetAboveLimit leaves a thinking_budget that is greater than or
+	// equal to max_tokens / max_completion_tokens. The zero value clamps.
+	AllowBudgetAboveLimit bool
 }
 
 // Error is a client error raised before the body is forwarded.
@@ -80,6 +83,9 @@ func Apply(body []byte, opt Options) ([]byte, error) {
 		if cap := convert.OutputCap(model, thinking); cap > 0 {
 			root["max_tokens"] = cap
 		}
+	}
+	if !opt.AllowBudgetAboveLimit {
+		convert.FitThinkingBudget(root)
 	}
 	return convert.Marshal(root)
 }

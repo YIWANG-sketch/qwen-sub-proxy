@@ -66,9 +66,10 @@ func (s *Server) handleTranslated(w http.ResponseWriter, r *http.Request, route 
 		chatBody, model, stream = prepared.Body, prepared.Model, prepared.Stream
 	default:
 		prepared, err := responses.Prepare(body, responses.Options{
-			InjectThinking: cur.ThinkingInject,
-			Effort:         cur.ThinkingEffort,
-			ApplyOutputCap: cur.ApplyOutputCap,
+			InjectThinking:        cur.ThinkingInject,
+			Effort:                cur.ThinkingEffort,
+			ApplyOutputCap:        cur.ApplyOutputCap,
+			AllowBudgetAboveLimit: !cur.ClampThinkingBudget,
 		})
 		if err != nil {
 			status = s.writeAPIError(w, route, err)

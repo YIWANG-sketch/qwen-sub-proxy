@@ -201,6 +201,9 @@ func TestMissingFileUsesDefaults(t *testing.T) {
 	if cur.ThinkingInject || cur.ApplyOutputCap {
 		t.Fatal("thinking injection or output cap is on by default")
 	}
+	if !cur.ClampThinkingBudget || !rt.PublicView().Thinking.ClampBudget {
+		t.Fatal("thinking budget clamp is off by default")
+	}
 	if cur.AdminKey != "" {
 		t.Fatal("admin key was generated")
 	}
@@ -240,6 +243,90 @@ func TestReplaceFilePreservesEmptySecret(t *testing.T) {
 	}
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("config permissions = %o, want 600", perm)
+	}
+}
+
+func TestClampThinkingBudgetPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"thinking":{"clamp_budget":false}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := LoadFrom(LoadInputs{
+		Env:    map[string]string{EnvHome: dir, EnvClientKey: "k"},
+		Flags:  map[string]string{"home": dir, "config": path},
+		Logger: testLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.Current().ClampThinkingBudget {
+		t.Fatal("file false did not disable the clamp")
+	}
+	if err := os.WriteFile(path, []byte(`{"thinking":{"clamp_budget":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Reload(false); err != nil {
+		t.Fatal(err)
+	}
+	if !rt.Current().ClampThinkingBudget {
+		t.Fatal("hot reload did not turn the clamp back on")
+	}
+
+	envOff, err := LoadFrom(LoadInputs{
+		Env: map[string]string{
+			EnvHome:          dir,
+			EnvClientKey:     "k",
+			EnvClampThinking: "false",
+		},
+		Flags:  map[string]string{"home": dir, "config": path},
+		Logger: testLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envOff.Current().ClampThinkingBudget {
+		t.Fatal("env false lost to the file")
+	}
+	if _, err := LoadFrom(LoadInputs{
+		Env: map[string]string{
+			EnvHome:          dir,
+			EnvClientKey:     "k",
+			EnvClampThinking: "maybe",
+		},
+		Flags:  map[string]string{"home": dir},
+		Logger: testLogger(),
+	}); err == nil {
+		t.Fatal("invalid clamp value was accepted")
+	}
+
+	pinned, err := LoadFrom(LoadInputs{
+		Env: map[string]string{
+			EnvHome:          dir,
+			EnvClientKey:     "k",
+			EnvClampThinking: "true",
+		},
+		Flags: map[string]string{
+			"home":                  dir,
+			"config":                path,
+			"clamp-thinking-budget": "false",
+		},
+		Logger: testLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned.Current().ClampThinkingBudget {
+		t.Fatal("flag false lost to env true")
+	}
+	if err := os.WriteFile(path, []byte(`{"thinking":{"clamp_budget":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.Reload(false); err != nil {
+		t.Fatal(err)
+	}
+	if pinned.Current().ClampThinkingBudget {
+		t.Fatal("reload overrode the startup flag")
 	}
 }
 

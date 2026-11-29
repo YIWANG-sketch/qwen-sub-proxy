@@ -71,6 +71,56 @@ func TestPrepareKeepsRolesToolsAndImage(t *testing.T) {
 	}
 }
 
+func TestPrepareClampsQwen4HighEffort(t *testing.T) {
+	body := []byte(`{"model":"qwen4-max","input":"hi","max_output_tokens":64000,"reasoning":{"effort":"high"},"stream":true}`)
+	prepared, err := Prepare(body, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chat map[string]any
+	if err := json.Unmarshal(prepared.Body, &chat); err != nil {
+		t.Fatal(err)
+	}
+	if !prepared.Stream || chat["stream"] != true {
+		t.Fatal("stream flag was dropped")
+	}
+	if chat["max_tokens"] != float64(64000) {
+		t.Fatalf("max_tokens = %v, want 64000", chat["max_tokens"])
+	}
+	if chat["thinking_budget"] != float64(63999) || chat["enable_thinking"] != true {
+		t.Fatalf("thinking = %v %v", chat["enable_thinking"], chat["thinking_budget"])
+	}
+	kept, err := Prepare(body, Options{AllowBudgetAboveLimit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(kept.Body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["thinking_budget"] != float64(131072) || raw["max_tokens"] != float64(64000) {
+		t.Fatalf("disabled clamp = %v %v", raw["thinking_budget"], raw["max_tokens"])
+	}
+}
+
+func TestPrepareClampsXHighToInjectedCap(t *testing.T) {
+	body := []byte(`{"model":"qwen4-max","input":"hi","reasoning":{"effort":"xhigh"},"stream":false}`)
+	prepared, err := Prepare(body, Options{ApplyOutputCap: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chat map[string]any
+	if err := json.Unmarshal(prepared.Body, &chat); err != nil {
+		t.Fatal(err)
+	}
+	if chat["stream"] != false {
+		t.Fatal("non-stream request was flipped")
+	}
+	if chat["max_tokens"] != float64(262144) || chat["thinking_budget"] != float64(262143) {
+		t.Fatalf("budget/max = %v %v", chat["thinking_budget"], chat["max_tokens"])
+	}
+}
+
 func TestPrepareRejectsVideoWithoutCallingUpstreamShape(t *testing.T) {
 	_, err := Prepare([]byte(`{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_video","video_url":"https://example.test/v.mp4"}]}]}`), Options{})
 	api, ok := err.(*Error)

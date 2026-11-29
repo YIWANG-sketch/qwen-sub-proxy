@@ -6,13 +6,16 @@ import (
 	"strings"
 	"time"
 
+	"qwen-sub-proxy/internal/convert"
 	"qwen-sub-proxy/internal/convert/chatnorm"
 )
 
 // handleChat forwards a chat completion request to the Qwen subscription
-// gateway. The default mode copies the body unchanged. Normalize only fills
-// fields the client left out. On an upstream 401 the access token is
-// refreshed once and the request is replayed exactly once.
+// gateway. The default mode copies the body unchanged, except a conflicting
+// thinking_budget, which is lowered so it stays under the max token limit.
+// Normalize only fills fields the client left out and then applies the same
+// clamp. On an upstream 401 the access token is refreshed once and the
+// request is replayed exactly once.
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	status := http.StatusOK
@@ -33,18 +36,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, "invalid_request_error", "invalid_body", "cannot read request body")
 		return
 	}
-	if s.settings().ChatMode == "normalize" {
-		cur := s.settings()
+	cur := s.settings()
+	if cur.ChatMode == "normalize" {
 		next, err := chatnorm.Apply(body, chatnorm.Options{
-			InjectThinking: cur.ThinkingInject,
-			Effort:         cur.ThinkingEffort,
-			ApplyOutputCap: cur.ApplyOutputCap,
+			InjectThinking:        cur.ThinkingInject,
+			Effort:                cur.ThinkingEffort,
+			ApplyOutputCap:        cur.ApplyOutputCap,
+			AllowBudgetAboveLimit: !cur.ClampThinkingBudget,
 		})
 		if err != nil {
 			status = s.writeAPIError(w, "chat", err)
 			return
 		}
 		body = next
+	} else if cur.ClampThinkingBudget {
+		body = convert.ClampThinkingBudgetJSON(body)
 	}
 
 	ctx, cancel := context.WithCancel(r.Context())

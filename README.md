@@ -194,6 +194,7 @@ Hot reload watches the file's mtime and size (`reload.poll_interval`, default `2
 | `upstream.messages` | `convert` (`probe` optional) | `QWEN_SUB_PROXY_MESSAGES_MODE` | |
 | `thinking.inject` | `false` | `QWEN_SUB_PROXY_THINKING_INJECT` | |
 | `thinking.default_effort` | `medium` | `QWEN_SUB_PROXY_THINKING_EFFORT` | |
+| `thinking.clamp_budget` | `true` | `QWEN_SUB_PROXY_CLAMP_THINKING_BUDGET` | `serve --clamp-thinking-budget` |
 | `limits.apply_output_cap` | `false` | `QWEN_SUB_PROXY_APPLY_OUTPUT_CAP` | |
 | `gateway.follow_redirects` | `false` | `QWEN_SUB_PROXY_FOLLOW_REDIRECTS` | |
 | `oauth.refresh_leeway` | `60s` | `QWEN_SUB_PROXY_REFRESH_LEEWAY` | |
@@ -221,7 +222,7 @@ A systemd unit named `qwen-sub-proxy` that runs `serve` with `QWEN_SUB_PROXY_HOM
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/v1/chat/completions` | OpenAI Chat Completions. Default is a byte passthrough, streaming and non-streaming |
+| `POST` | `/v1/chat/completions` | OpenAI Chat Completions. Default is a byte passthrough, streaming and non-streaming. A `thinking_budget` that is not strictly below `max_tokens` / `max_completion_tokens` is lowered to limit−1 (`thinking.clamp_budget`, default on) |
 | `POST` | `/v1/responses` | OpenAI Responses, converted to Chat unless `upstream.responses=probe` finds a native 2xx |
 | `POST` | `/v1/messages` | Anthropic Messages, converted the same way. Accepts `Authorization: Bearer` or `x-api-key` |
 | `GET` | `/v1/models` | OpenAI model list plus gateway `context_window_tokens` and `input_modalities` when present. Cached. 401 retries once; 403 does not return a stale list; 5xx may |
@@ -251,6 +252,7 @@ A systemd unit named `qwen-sub-proxy` that runs `serve` with `QWEN_SUB_PROXY_HOM
 | `401 reauthentication_required` | The refresh token expired. Run `./qwen-sub-proxy login`. |
 | `402 insufficient_quota` | The weekly credit of the subscription is used up. `error.quota.reset_at` carries the reset timestamp. The proxy forwards the error unchanged and never retries it. |
 | `invalid_parameter_error: Range of max_tokens should be [1, 131072]` | Lower `max_tokens`. |
+| `max_completion_tokens [N] must be greater than thinking_budget [M]` | The proxy now lowers `thinking_budget` to N−1 (`thinking.clamp_budget`, default on) and does not raise the max token limit. |
 | Nothing arrives while streaming | Check `~/Library/Logs/qwen-sub-proxy.log` for the request status. |
 
 ## Legal and terms of service

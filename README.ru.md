@@ -187,6 +187,7 @@ Qwen возвращает reasoning в **нестандартном поле**: 
 | `upstream.chat` | `passthrough` | `QWEN_SUB_PROXY_CHAT_MODE` |
 | `upstream.responses` / `messages` | `convert` | `QWEN_SUB_PROXY_RESPONSES_MODE`, `QWEN_SUB_PROXY_MESSAGES_MODE` |
 | `thinking.inject` | `false` | `QWEN_SUB_PROXY_THINKING_INJECT` |
+| `thinking.clamp_budget` | `true` | `QWEN_SUB_PROXY_CLAMP_THINKING_BUDGET`（флаг `serve --clamp-thinking-budget`） |
 | `limits.apply_output_cap` | `false` | `QWEN_SUB_PROXY_APPLY_OUTPUT_CAP` |
 | `gateway.follow_redirects` | `false` | `QWEN_SUB_PROXY_FOLLOW_REDIRECTS` |
 | `oauth.refresh_leeway` | `60s` | `QWEN_SUB_PROXY_REFRESH_LEEWAY` |
@@ -237,6 +238,7 @@ Admin API на том же loopback-сокете. Пустой admin key озн�
 | `401 reauthentication_required` | Истёк refresh_token. Выполни `./qwen-sub-proxy login`. |
 | `402 insufficient_quota` | Исчерпан недельный кредит подписки. `error.quota.reset_at` содержит время сброса. Прокси пробрасывает ошибку без изменений и никогда её не повторяет. |
 | `invalid_parameter_error: Range of max_tokens should be [1, 131072]` | Уменьши `max_tokens`. |
+| `max_completion_tokens [N] must be greater than thinking_budget [M]` | Прокси опускает `thinking_budget` до N−1 (`thinking.clamp_budget`, по умолчанию включено) и не повышает лимит токенов. |
 | В стриминге ничего не приходит | Посмотри `~/Library/Logs/qwen-sub-proxy.log` — там статус каждого запроса. |
 
 ## Юридические рамки и условия использования

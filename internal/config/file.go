@@ -54,6 +54,7 @@ type fileDoc struct {
 	Thinking *struct {
 		Inject        *bool   `json:"inject"`
 		DefaultEffort *string `json:"default_effort"`
+		ClampBudget   *bool   `json:"clamp_budget"`
 	} `json:"thinking"`
 	Limits *struct {
 		ApplyOutputCap *bool `json:"apply_output_cap"`
